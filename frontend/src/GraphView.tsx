@@ -23,8 +23,9 @@ function nodeId(value: unknown): string {
 export default function GraphView({ graph, activeNodeId, hop, onSelectNode }: GraphViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const graphRef = useRef<any>(null);
-  const lastStep = useRef(0);
+  const lastKey = useRef("");
   const [width, setWidth] = useState(300);
+  const [hoveredNode, setHoveredNode] = useState<string | null>(null);
 
   // ForceGraph mutates its data, so hand it a private copy.
   const data = useMemo(
@@ -46,10 +47,16 @@ export default function GraphView({ graph, activeNodeId, hop, onSelectNode }: Gr
     return () => observer.disconnect();
   }, []);
 
+  // A replay restarts from step 1, so a null hop resets the "already fired" key.
+  useEffect(() => {
+    if (!hop) lastKey.current = "";
+  }, [hop]);
+
   useEffect(() => {
     if (!hop) return;
-    if (hop.step <= lastStep.current) return;
-    lastStep.current = hop.step;
+    const key = `${hop.step}:${hop.spanId}`;
+    if (key === lastKey.current) return;
+    lastKey.current = key;
     const fg = graphRef.current;
     if (!fg) return;
     const link = data.links.find(
@@ -65,6 +72,34 @@ export default function GraphView({ graph, activeNodeId, hop, onSelectNode }: Gr
     }
   }, [hop, data]);
 
+  // Spread imported documents out: more charge and longer links as the graph grows.
+  useEffect(() => {
+    const fg = graphRef.current;
+    if (!fg) return;
+    const count = Math.max(1, data.nodes.length);
+    const charge = fg.d3Force("charge");
+    if (charge && typeof charge.strength === "function") charge.strength(-160 - count * 12);
+    const linkForce = fg.d3Force("link");
+    if (linkForce && typeof linkForce.distance === "function") linkForce.distance(55 + count * 6);
+    fg.d3ReheatSimulation?.();
+  }, [data]);
+
+  // Labels only where they help: active, hovered and their neighbours.
+  const labelled = useMemo(() => {
+    const ids = new Set<string>();
+    if (activeNodeId) ids.add(activeNodeId);
+    if (hoveredNode) ids.add(hoveredNode);
+    for (const link of data.links) {
+      const source = nodeId(link.source);
+      const target = nodeId(link.target);
+      if (source === activeNodeId) ids.add(target);
+      if (target === activeNodeId) ids.add(source);
+      if (source === hoveredNode) ids.add(target);
+      if (target === hoveredNode) ids.add(source);
+    }
+    return ids;
+  }, [activeNodeId, hoveredNode, data.links]);
+
   return (
     <div className="graph-box" ref={containerRef}>
       <ForceGraph2D
@@ -73,8 +108,9 @@ export default function GraphView({ graph, activeNodeId, hop, onSelectNode }: Gr
         width={width}
         height={300}
         backgroundColor="#0c1017"
-        cooldownTicks={90}
-        d3AlphaDecay={0.03}
+        cooldownTicks={140}
+        d3AlphaDecay={0.025}
+        warmupTicks={20}
         linkColor={() => "rgba(125,211,252,0.28)"}
         linkWidth={1.2}
         linkDirectionalParticles={2}
@@ -82,6 +118,7 @@ export default function GraphView({ graph, activeNodeId, hop, onSelectNode }: Gr
         linkDirectionalParticleSpeed={0.006}
         linkDirectionalParticleColor={() => "#a78bfa"}
         onNodeClick={(node: any) => onSelectNode(String(node.id))}
+        onNodeHover={(node: any) => setHoveredNode(node ? String(node.id) : null)}
         nodeRelSize={5}
         nodeCanvasObject={(node: any, ctx: CanvasRenderingContext2D, scale: number) => {
           const active = node.id === activeNodeId;
@@ -109,12 +146,13 @@ export default function GraphView({ graph, activeNodeId, hop, onSelectNode }: Gr
                 : "#4b5c74";
           ctx.fill();
 
+          if (!labelled.has(String(node.id))) return;
           const label = String(node.label ?? node.id);
           const fontSize = Math.max(9 / scale, 2.6);
           ctx.font = `${fontSize}px ui-sans-serif, system-ui, sans-serif`;
           ctx.textAlign = "center";
           ctx.textBaseline = "top";
-          ctx.fillStyle = active ? "#dff4ff" : dimmed ? "#5b6577" : "#8b97ab";
+          ctx.fillStyle = active || node.id === hoveredNode ? "#dff4ff" : dimmed ? "#5b6577" : "#8b97ab";
           ctx.fillText(label, node.x, node.y + radius + 2);
         }}
         nodePointerAreaPaint={(node: any, color: string, ctx: CanvasRenderingContext2D) => {

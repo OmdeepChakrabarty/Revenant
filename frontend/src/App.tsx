@@ -554,7 +554,14 @@ function App() {
           <section className="pane">
             <div className="pane-head">
               <h2>Link graph</h2>
-              <span className="mono muted">hop stream</span>
+              <button
+                className="btn btn-sm"
+                onClick={replayTraversal}
+                disabled={!answer || answer.traversal.length === 0}
+                title="Replay the particles for the last traversal"
+              >
+                Replay
+              </button>
             </div>
             <div className="pane-body tight">
               <GraphView
