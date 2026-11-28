@@ -515,20 +515,36 @@ export async function editDoc(
   return { store: updated, version: next };
 }
 
-/* --------------------------------------------------- markdown importer */
+/* ------------------------------------------------------- document import */
 
 const WIKILINK_RE = /(!?)\[\[([^\]|#]+?)(?:#([^\]|]+?))?(?:\|([^\]]+?))?\]\]/g;
 
-export interface ImportFile {
+export interface ImportInput {
+  /** File name, or the title typed into "Paste text". */
   name: string;
-  content: string;
+  /** Already-read text (paste, or a caller that read the file itself). */
+  text?: string;
+  /** Browser File; PDFs are parsed with pdf.js, everything else read as text. */
+  file?: File;
+  title?: string;
 }
 
-export interface ImportResult {
+export interface ImportOutcome {
   store: XanaduStore;
   importedDocIds: string[];
   linkCount: number;
+  notices: string[];
+  errors: string[];
 }
+
+/** Per-file and archive limits shown in the UI. */
+export const IMPORT_LIMITS = {
+  pdfBytes: 8 * 1024 * 1024,
+  docChars: 400_000,
+  totalChars: 1_200_000,
+} as const;
+
+export const PDF_NO_TEXT = "This PDF has no text layer; OCR is not supported.";
 
 interface TextRange {
   start: number;
@@ -541,10 +557,18 @@ interface ResolvedDoc {
   version: number;
 }
 
+interface ParsedWikilink {
+  target: string;
+  fragment: string;
+  label: string;
+  embed: boolean;
+}
+
 const EXCERPT_LIMIT = 400;
+const PDF_LINE_TOLERANCE = 2.5;
 
 function stripExtension(name: string): string {
-  return name.replace(/^.*[\\/]/, "").replace(/\.(md|markdown|txt|text)$/i, "").trim();
+  return name.replace(/^.*[\\/]/, "").replace(/\.(md|markdown|txt|text|pdf)$/i, "").trim();
 }
 
 function slugify(title: string): string {
@@ -617,23 +641,309 @@ function headingRange(content: string, heading: string): TextRange | null {
   return firstParagraph(content, match.index + match[0].length);
 }
 
-/**
- * Import Markdown files as immutable v1 documents and turn every wikilink
- * (`[[Note]]`, `![[Embed]]`, `[[Note#Heading]]`, `[[Note#^block]]`) into a
- * span link, mirroring quartz's `wikilinkRegex` (AGENTS.md bonus feature).
- * Files whose targets are not being imported are skipped rather than guessed.
- */
-export async function importMarkdownFiles(
-  store: XanaduStore,
-  files: ImportFile[],
-): Promise<ImportResult> {
-  let next = store;
-  const imported: { docId: string; title: string; content: string }[] = [];
+/* --------------------------------------------------- plain-text normalise */
 
-  for (const file of files) {
-    const title = stripExtension(file.name) || `Imported note ${imported.length + 1}`;
-    const content = (file.content ?? "").trim();
-    if (!content) continue;
+/** Every `[[wikilink]]` occurrence in the raw Markdown, in document order. */
+function parseWikilinks(raw: string): ParsedWikilink[] {
+  const links: ParsedWikilink[] = [];
+  WIKILINK_RE.lastIndex = 0;
+  let match: RegExpExecArray | null = WIKILINK_RE.exec(raw);
+  while (match) {
+    links.push({
+      target: (match[2] ?? "").trim(),
+      fragment: (match[3] ?? "").trim(),
+      label: (match[4] ?? "").trim(),
+      embed: match[1] === "!",
+    });
+    match = WIKILINK_RE.exec(raw);
+  }
+  WIKILINK_RE.lastIndex = 0;
+  return links;
+}
+
+/**
+ * Strip Markdown/HTML down to the plain text the Reader will display, so the
+ * stored v1 content is exactly what the reader sees. Paragraph breaks survive.
+ */
+export function normalizeToPlainText(raw: string): string {
+  let text = (raw ?? "").replace(/\r\n?/g, "\n");
+  text = text.replace(/```[^\n]*\n([\s\S]*?)```/g, "$1");
+  text = text.replace(/~~~[^\n]*\n([\s\S]*?)~~~/g, "$1");
+  text = text.replace(/<\/?[a-zA-Z][^>]*>/g, "");
+  text = text.replace(/^[ \t]*#{1,6}[ \t]+/gm, "");
+  text = text.replace(/^[ \t]*>[ \t]?/gm, "");
+  text = text.replace(/^[ \t]*[-*+][ \t]+/gm, "");
+  text = text.replace(/^[ \t]*\d+[.)][ \t]+/gm, "");
+  text = text.replace(/^[ \t]*([-*_])\1{2,}[ \t]*$/gm, "");
+  text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+  text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+  text = text.replace(WIKILINK_RE, (_all, _bang, target: string, _fragment, label?: string) =>
+    (label || target || "").trim(),
+  );
+  WIKILINK_RE.lastIndex = 0;
+  text = text.replace(/`([^`]+)`/g, "$1");
+  text = text.replace(/~~([^~]+)~~/g, "$1");
+  text = text.replace(/\*\*\*([^*]+)\*\*\*/g, "$1");
+  text = text.replace(/\*\*([^*]+)\*\*/g, "$1");
+  text = text.replace(/(^|[^\w*])\*([^*\n]+)\*(?!\w)/g, "$1$2");
+  text = text.replace(/__([^_\n]+)__/g, "$1");
+  text = text.replace(/(^|[^\w_])_([^_\n]+)_(?!\w)/g, "$1$2");
+  text = text
+    .split("\n")
+    .map((line) => line.replace(/[ \t]+/g, " ").replace(/[ \t]+$/, ""))
+    .join("\n");
+  text = text.replace(/^\n+/, "").replace(/\n{3,}/g, "\n\n").replace(/\s+$/, "");
+  return text;
+}
+
+/* --------------------------------------------------------------- pdf.js */
+
+interface PdfItem {
+  str: string;
+  width: number;
+  height: number;
+  transform: number[];
+}
+
+interface PdfLine {
+  text: string;
+  x: number;
+  xEnd: number;
+  y: number;
+}
+
+interface PdfPage {
+  lines: PdfLine[];
+}
+
+type PdfProgress = (message: string) => void;
+
+function medianOf(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle];
+}
+
+/** Group text items into visual rows, then into left-to-right lines. */
+function pageToLines(items: PdfItem[], pageWidth: number): PdfLine[] {
+  const rows: { y: number; items: PdfItem[] }[] = [];
+  for (const item of items) {
+    if (!item || typeof item.str !== "string" || !item.str.trim()) continue;
+    const y = item.transform[5];
+    const row = rows.find((candidate) => Math.abs(candidate.y - y) <= PDF_LINE_TOLERANCE);
+    if (row) row.items.push(item);
+    else rows.push({ y, items: [item] });
+  }
+
+  const lines: PdfLine[] = [];
+  for (const row of rows) {
+    const sorted = [...row.items].sort((a, b) => a.transform[4] - b.transform[4]);
+    let text = "";
+    let previousEnd: number | null = null;
+    let x = Number.POSITIVE_INFINITY;
+    let xEnd = 0;
+    for (const item of sorted) {
+      const start = item.transform[4];
+      const gap = previousEnd === null ? 0 : start - previousEnd;
+      if (text.length > 0 && gap > Math.max(1.5, item.height * 0.24) && !/\s$/.test(text)) text += " ";
+      text += item.str;
+      x = Math.min(x, start);
+      xEnd = Math.max(xEnd, start + (item.width || 0));
+      previousEnd = start + (item.width || 0);
+    }
+    const cleaned = text.replace(/\s+/g, " ").trim();
+    if (cleaned) lines.push({ text: cleaned, x: Number.isFinite(x) ? x : 0, xEnd, y: row.y });
+  }
+
+  // Reading order: top to bottom; detect a two-column layout and read the whole
+  // left column before the right one.
+  lines.sort((a, b) => b.y - a.y || a.x - b.x);
+  const middle = pageWidth / 2;
+  const gutter = Math.max(8, pageWidth * 0.04);
+  const left = lines.filter((line) => line.xEnd <= middle + gutter / 2);
+  const right = lines.filter((line) => line.x >= middle - gutter / 2);
+  const crossing = lines.length - left.length - right.length;
+  const twoColumn =
+    lines.length >= 8 &&
+    left.length >= lines.length * 0.25 &&
+    right.length >= lines.length * 0.25 &&
+    crossing <= lines.length * 0.15;
+
+  if (!twoColumn) return lines;
+  return [...left, ...right];
+}
+
+/** Join the lines of one column flow, honouring hyphenated line ends. */
+function appendLine(current: string, next: string): string {
+  if (!current) return next;
+  if (/-$/.test(current) && /^[a-z]/.test(next)) return `${current.slice(0, -1)}${next}`;
+  return `${current} ${next}`;
+}
+
+function linesToParagraphs(lines: PdfLine[]): string[] {
+  if (lines.length === 0) return [];
+  const gaps: number[] = [];
+  for (let index = 1; index < lines.length; index += 1) {
+    const gap = lines[index - 1].y - lines[index].y;
+    if (gap > 0) gaps.push(gap);
+  }
+  const typical = medianOf(gaps) || 0;
+  const paragraphs: string[] = [];
+  let current = "";
+  let previousY: number | null = null;
+  for (const line of lines) {
+    const gap = previousY === null ? 0 : previousY - line.y;
+    if (current && typical > 0 && gap > typical * 1.55) {
+      paragraphs.push(current);
+      current = "";
+    }
+    current = appendLine(current, line.text);
+    previousY = line.y;
+  }
+  if (current) paragraphs.push(current);
+  return paragraphs;
+}
+
+/** Header/footer removal: drop short lines repeated on more than half the pages. */
+function dropRepeatedLines(pages: PdfPage[]): PdfPage[] {
+  if (pages.length < 2) return pages;
+  const occurrences = new Map<string, Set<number>>();
+  pages.forEach((page, pageIndex) => {
+    for (const line of page.lines) {
+      const key = line.text.toLowerCase();
+      if (key.length > 120) continue;
+      const set = occurrences.get(key) ?? new Set<number>();
+      set.add(pageIndex);
+      occurrences.set(key, set);
+    }
+  });
+  const repeated = new Set<string>();
+  for (const [key, set] of occurrences) {
+    if (set.size > pages.length / 2) repeated.add(key);
+  }
+  if (repeated.size === 0) return pages;
+  return pages.map((page) => ({
+    lines: page.lines.filter((line) => !repeated.has(line.text.toLowerCase())),
+  }));
+}
+
+/** pdf.js, loaded lazily and configured the Vite way (`?url` worker). */
+async function extractPdfText(file: File, onProgress?: PdfProgress): Promise<string> {
+  const [pdfjs, worker] = await Promise.all([
+    import("pdfjs-dist"),
+    import("pdfjs-dist/build/pdf.worker.min.mjs?url"),
+  ]);
+  pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
+  const data = new Uint8Array(await file.arrayBuffer());
+  const task = pdfjs.getDocument({ data });
+  const document = await task.promise;
+  const pages: PdfPage[] = [];
+  try {
+    for (let index = 1; index <= document.numPages; index += 1) {
+      onProgress?.(`Reading ${file.name} — page ${index} of ${document.numPages}`);
+      const page = await document.getPage(index);
+      const viewport = page.getViewport({ scale: 1 });
+      const content = await page.getTextContent();
+      const items = content.items as unknown as PdfItem[];
+      pages.push({ lines: pageToLines(items, viewport.width) });
+    }
+  } finally {
+    await task.destroy();
+  }
+
+  const cleaned = dropRepeatedLines(pages);
+  const paragraphs = cleaned.flatMap((page) => linesToParagraphs(page.lines));
+  return paragraphs.join("\n\n").trim();
+}
+
+/* ---------------------------------------------------------------- import */
+
+function isPdf(name: string): boolean {
+  return /\.pdf$/i.test(name);
+}
+
+function totalStoredChars(store: XanaduStore): number {
+  return store.documentVersions.reduce((sum, version) => sum + version.content.length, 0);
+}
+
+/**
+ * Import any mix of PDF, Markdown and plain text into append-only documents.
+ * Everything is normalised to plain text first, and `[[wikilinks]]` parsed
+ * before the Markdown syntax is stripped (quartz-style, AGENTS.md §4).
+ */
+export async function importDocuments(
+  store: XanaduStore,
+  inputs: ImportInput[],
+  onProgress?: PdfProgress,
+): Promise<ImportOutcome> {
+  let next = store;
+  const notices: string[] = [];
+  const errors: string[] = [];
+  const imported: {
+    docId: string;
+    title: string;
+    content: string;
+    wikilinks: ParsedWikilink[];
+  }[] = [];
+  let totalChars = totalStoredChars(store);
+
+  for (const input of inputs) {
+    const name = (input.name || "").trim() || "Imported note";
+    const title =
+      (input.title ?? "").trim() ||
+      stripExtension(name) ||
+      `Imported note ${store.documents.length + imported.length + 1}`;
+
+    let raw = input.text ?? "";
+    if (!raw && input.file) {
+      if (isPdf(input.file.name || name)) {
+        if (input.file.size > IMPORT_LIMITS.pdfBytes) {
+          errors.push(`“${name}” is ${(input.file.size / 1024 / 1024).toFixed(1)} MB; the PDF limit is 8 MB.`);
+          continue;
+        }
+        try {
+          raw = await extractPdfText(input.file, onProgress);
+        } catch (caught) {
+          const message = caught instanceof Error ? caught.message : "unknown error";
+          errors.push(`Could not read “${name}”: ${message}.`);
+          continue;
+        }
+        if (!raw.trim()) {
+          errors.push(`${PDF_NO_TEXT} (“${name}”)`);
+          continue;
+        }
+      } else {
+        onProgress?.(`Reading ${name}`);
+        raw = await input.file.text();
+      }
+    }
+
+    if (!raw.trim()) {
+      errors.push(`“${name}” had no readable text — nothing was imported from it.`);
+      continue;
+    }
+
+    const wikilinks = parseWikilinks(raw);
+    const content = normalizeToPlainText(raw);
+    if (!content.trim()) {
+      errors.push(`“${name}” had no text once formatting was removed.`);
+      continue;
+    }
+    if (content.length > IMPORT_LIMITS.docChars) {
+      errors.push(
+        `“${name}” is ${content.length.toLocaleString()} characters; the limit is ${IMPORT_LIMITS.docChars.toLocaleString()} per document.`,
+      );
+      continue;
+    }
+    if (totalChars + content.length > IMPORT_LIMITS.totalChars) {
+      errors.push(
+        `The archive limit is ${IMPORT_LIMITS.totalChars.toLocaleString()} characters. Remove a source before importing “${name}”.`,
+      );
+      break;
+    }
+    totalChars += content.length;
+
     const docId = uniqueDocId(next, title);
     const createdAt = new Date().toISOString();
     next = {
@@ -655,10 +965,12 @@ export async function importMarkdownFiles(
         },
       ],
     };
-    imported.push({ docId, title, content });
+    imported.push({ docId, title, content, wikilinks });
   }
 
-  if (imported.length === 0) return { store, importedDocIds: [], linkCount: 0 };
+  if (imported.length === 0) {
+    return { store, importedDocIds: [], linkCount: 0, notices, errors };
+  }
 
   const index = new Map<string, ResolvedDoc>();
   for (const doc of next.documents) {
@@ -676,47 +988,62 @@ export async function importMarkdownFiles(
 
   const links: SpanLink[] = [];
   for (const source of imported) {
-    WIKILINK_RE.lastIndex = 0;
-    let match: RegExpExecArray | null = WIKILINK_RE.exec(source.content);
-    while (match) {
-      const token = match[0];
-      const embed = match[1] === "!";
-      const fragment = (match[3] ?? "").trim();
-      const target = resolve(match[2] ?? "");
-      if (target) {
-        const range = fragment.startsWith("^")
-          ? blockRange(target.content, fragment.slice(1))
-          : fragment
-            ? headingRange(target.content, fragment)
-            : null;
-        const chosen = range ?? firstParagraph(target.content);
-        if (chosen && chosen.end > chosen.start) {
-          const span = makeSpan(target.docId, target.version, target.content, chosen.start, chosen.end);
-          links.push({
-            linkId: `link_${source.docId}_${match.index}_${target.docId}`,
-            linkType: embed ? "transclusion" : fragment.startsWith("^") ? "block_ref" : "wikilink",
-            fromDocVersionId: `${source.docId}@v1`,
-            fromStart: match.index,
-            fromEnd: match.index + token.length,
-            toDocVersionId: span.docVersionId,
-            toStart: span.start,
-            toEnd: span.end,
-            exactQuote: span.exact,
-            prefix: span.prefix,
-            suffix: span.suffix,
-          });
-        }
-      }
-      match = WIKILINK_RE.exec(source.content);
+    let cursor = 0;
+    for (const wikilink of source.wikilinks) {
+      const label = (wikilink.label || wikilink.target).trim();
+      if (!label) continue;
+      const at = source.content.indexOf(label, cursor);
+      if (at < 0) continue;
+      cursor = at + label.length;
+      const target = resolve(wikilink.target);
+      if (!target) continue;
+      const range = wikilink.fragment.startsWith("^")
+        ? blockRange(target.content, wikilink.fragment.slice(1))
+        : wikilink.fragment
+          ? headingRange(target.content, wikilink.fragment)
+          : null;
+      const chosen = range ?? firstParagraph(target.content);
+      if (!chosen || chosen.end <= chosen.start) continue;
+      const span = makeSpan(target.docId, target.version, target.content, chosen.start, chosen.end);
+      links.push({
+        linkId: `link_${source.docId}_${at}_${target.docId}`,
+        linkType: wikilink.embed ? "transclusion" : wikilink.fragment.startsWith("^") ? "block_ref" : "wikilink",
+        fromDocVersionId: `${source.docId}@v1`,
+        fromStart: at,
+        fromEnd: at + label.length,
+        toDocVersionId: span.docVersionId,
+        toStart: span.start,
+        toEnd: span.end,
+        exactQuote: span.exact,
+        prefix: span.prefix,
+        suffix: span.suffix,
+      });
     }
   }
 
   const updated: XanaduStore = links.length
     ? { ...next, spanLinks: [...next.spanLinks, ...links] }
     : next;
-  saveStore(updated);
-  return { store: updated, importedDocIds: imported.map((doc) => doc.docId), linkCount: links.length };
+
+  if (!saveStore(updated)) {
+    return {
+      store,
+      importedDocIds: [],
+      linkCount: 0,
+      notices,
+      errors: [...errors, STORAGE_FULL_MESSAGE],
+    };
+  }
+
+  return {
+    store: updated,
+    importedDocIds: imported.map((doc) => doc.docId),
+    linkCount: links.length,
+    notices,
+    errors,
+  };
 }
+
 
 export function saveAnswer(store: XanaduStore, answer: AIAnswerRecord): XanaduStore {
   const updated: XanaduStore = { ...store, aiAnswers: [...store.aiAnswers, answer] };

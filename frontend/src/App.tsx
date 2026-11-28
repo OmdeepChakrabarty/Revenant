@@ -20,7 +20,8 @@ import {
   editDoc,
   estimateStorageBytes,
   getVersionsForDoc,
-  importMarkdownFiles,
+  IMPORT_LIMITS,
+  importDocuments,
   loadOrSeedStore,
   refreshAnswerStaleness,
   resetDemoData,
@@ -29,7 +30,7 @@ import {
   setDocUseInQuestions,
   sourceAvailability,
 } from "./xanadu";
-import type { AIAnswerRecord, SpanAddress, TraversalHop, XanaduStore } from "./xanadu";
+import type { AIAnswerRecord, ImportInput, SpanAddress, TraversalHop, XanaduStore } from "./xanadu";
 
 const DEFAULT_QUESTION = "Why does a Xanadu citation survive an edit?";
 const PULSE_CLASS = "pulse-hit";
@@ -80,12 +81,16 @@ function App() {
   const [requestedVersion, setRequestedVersion] = useState<string | null>(null);
   const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null);
   const [importing, setImporting] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importStatus, setImportStatus] = useState("");
+  const [dragActive, setDragActive] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const [storageError, setStorageError] = useState<string | null>(null);
   const timers = useRef<number[]>([]);
   const pinnedClaim = useRef<number | null>(null);
   const focusNonce = useRef(0);
+  const dragDepth = useRef(0);
 
   const clearTimers = useCallback(() => {
     timers.current.forEach((id) => window.clearTimeout(id));
@@ -333,23 +338,23 @@ function App() {
     });
   }, [answer, clearTimers]);
 
-  const importFiles = useCallback(
-    async (files: File[]) => {
-      if (!store || files.length === 0) return;
+  const runImport = useCallback(
+    async (inputs: ImportInput[]) => {
+      if (!store || inputs.length === 0 || importing) return;
       setImporting(true);
+      setImportStatus("Reading…");
       setError(null);
       setNotice(null);
       try {
-        const payload = await Promise.all(
-          files.map(async (file) => ({ name: file.name, content: await file.text() })),
-        );
-        const result = await importMarkdownFiles(store, payload);
+        const result = await importDocuments(store, inputs, (message) => setImportStatus(message));
+        applyStore(result.store);
+        if (result.errors.length > 0) setError(result.errors.join(" "));
         if (result.importedDocIds.length === 0) {
-          setNotice("Those files had no text in them — nothing was imported.");
+          setNotice("Nothing was imported. See the message above.");
           return;
         }
-        applyStore(result.store);
         setActiveDocId(result.importedDocIds[0]);
+        setImportOpen(false);
         const docs = `${result.importedDocIds.length} document${result.importedDocIds.length === 1 ? "" : "s"}`;
         const links = result.linkCount > 0
           ? ` and ${result.linkCount} span link${result.linkCount === 1 ? "" : "s"}`
@@ -359,9 +364,18 @@ function App() {
         setError(`Import failed: ${errorMessage(caught)}`);
       } finally {
         setImporting(false);
+        setImportStatus("");
       }
     },
-    [applyStore, store],
+    [applyStore, importing, store],
+  );
+
+  const importFiles = useCallback(
+    (files: File[]) => {
+      if (files.length === 0) return;
+      void runImport(files.map((file) => ({ name: file.name, file })));
+    },
+    [runImport],
   );
 
   const saveDocument = useCallback(
@@ -457,7 +471,30 @@ function App() {
   }
 
   return (
-    <div className="app">
+    <div
+      className="app"
+      onDragEnter={(event) => {
+        if (!event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        dragDepth.current += 1;
+        setDragActive(true);
+      }}
+      onDragOver={(event) => {
+        if (!event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+      }}
+      onDragLeave={() => {
+        dragDepth.current = Math.max(0, dragDepth.current - 1);
+        if (dragDepth.current === 0) setDragActive(false);
+      }}
+      onDrop={(event) => {
+        if (!event.dataTransfer.files || event.dataTransfer.files.length === 0) return;
+        event.preventDefault();
+        dragDepth.current = 0;
+        setDragActive(false);
+        importFiles(Array.from(event.dataTransfer.files));
+      }}
+    >
       <header className="topbar">
         <div className="brand">
           <h1>
@@ -475,23 +512,13 @@ function App() {
         >
           Sources ({activeDocs.length})
         </button>
-        <label
-          className="btn btn-sm import-btn"
-          title="Import Markdown files. [[wikilinks]] and ![[embeds]] become span links."
+        <button
+          className="btn btn-sm"
+          onClick={() => setImportOpen(true)}
+          title="Import PDF, Markdown or text — or drop files anywhere"
         >
-          {importing ? "Importing…" : "Import Markdown"}
-          <input
-            type="file"
-            multiple
-            accept=".md,.markdown,.txt,text/markdown,text/plain"
-            disabled={importing}
-            onChange={(event) => {
-              const files = Array.from(event.currentTarget.files ?? []);
-              event.currentTarget.value = "";
-              void importFiles(files);
-            }}
-          />
-        </label>
+          {importing ? "Importing…" : "Import"}
+        </button>
         <span className="badge" title="Every edit appends a new immutable version">
           {activeDocs.length} sources · {store.documentVersions.length} versions · {store.spanLinks.length} spans
         </span>
@@ -571,7 +598,7 @@ function App() {
             onSelectSpan={selectSpan}
             onHoverSpan={hoverSpan}
             onSave={saveDocument}
-            onOpenImport={openImportDialog}
+            onOpenImport={() => setImportOpen(true)}
             onResetDemoData={resetSources}
             importing={importing}
           />
@@ -598,6 +625,24 @@ function App() {
         </Xwrapper>
       </div>
 
+      {importOpen && (
+        <ImportPanel
+          importing={importing}
+          status={importStatus}
+          onClose={() => setImportOpen(false)}
+          onFiles={importFiles}
+          onPaste={(title, text) => {
+            void runImport([{ name: title || "Pasted text", title, text }]);
+          }}
+        />
+      )}
+
+      {dragActive && (
+        <div className="drop-overlay" aria-hidden="true">
+          Drop PDF, Markdown or text to import
+        </div>
+      )}
+
       {sourcesOpen && (
         <SourcesPanel
           store={store}
@@ -613,10 +658,126 @@ function App() {
       )}
     </div>
   );
+}
 
-  function openImportDialog() {
-    void importFiles([]);
-  }
+/* ------------------------------------------------------------- import */
+
+interface ImportPanelProps {
+  importing: boolean;
+  status: string;
+  onClose: () => void;
+  onFiles: (files: File[]) => void;
+  onPaste: (title: string, text: string) => void;
+}
+
+function ImportPanel({ importing, status, onClose, onFiles, onPaste }: ImportPanelProps) {
+  const [title, setTitle] = useState("");
+  const [text, setText] = useState("");
+  const [dragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  return (
+    <div className="import-scrim" role="presentation" onClick={onClose}>
+      <div
+        className="import-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Import documents"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="sources-head" style={{ padding: "0 0 12px" }}>
+          <div>
+            <h2>Import documents</h2>
+            <p className="small muted" style={{ margin: 0 }}>
+              PDF, Markdown or plain text · several files at once
+            </p>
+          </div>
+          <button className="btn btn-sm" onClick={onClose}>
+            Close
+          </button>
+        </div>
+
+        <div
+          className={`drop-zone${dragging ? " over" : ""}`}
+          onDragOver={(event) => {
+            event.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            setDragging(false);
+            const files = Array.from(event.dataTransfer.files ?? []);
+            if (files.length > 0) onFiles(files);
+          }}
+        >
+          <p style={{ margin: "0 0 10px" }}>Drop files here</p>
+          <label className="btn btn-sm import-btn">
+            Choose files
+            <input
+              type="file"
+              multiple
+              accept=".pdf,.md,.markdown,.txt,application/pdf,text/markdown,text/plain"
+              disabled={importing}
+              onChange={(event) => {
+                const files = Array.from(event.currentTarget.files ?? []);
+                event.currentTarget.value = "";
+                if (files.length > 0) onFiles(files);
+              }}
+            />
+          </label>
+          <p className="small muted" style={{ margin: "10px 0 0" }}>
+            PDF up to {(IMPORT_LIMITS.pdfBytes / 1024 / 1024).toFixed(0)} MB ·{" "}
+            {IMPORT_LIMITS.docChars.toLocaleString()} characters per document ·{" "}
+            {IMPORT_LIMITS.totalChars.toLocaleString()} total
+          </p>
+        </div>
+
+        {importing && (
+          <p className="small muted pulsing" style={{ margin: "10px 0 0" }}>
+            {status || "Importing…"}
+          </p>
+        )}
+
+        <div className="divider" />
+
+        <p className="section-title">Paste text</p>
+        <input
+          className="import-title"
+          placeholder="Document title"
+          value={title}
+          onChange={(event) => setTitle(event.target.value)}
+          aria-label="Pasted document title"
+        />
+        <textarea
+          className="import-text"
+          placeholder="Paste Markdown or plain text here…"
+          value={text}
+          onChange={(event) => setText(event.target.value)}
+          spellCheck={false}
+          aria-label="Pasted document text"
+        />
+        <div className="import-actions">
+          <button
+            className="btn btn-primary btn-sm"
+            disabled={importing || !text.trim()}
+            onClick={() => onPaste(title.trim() || "Pasted text", text)}
+          >
+            Import pasted text
+          </button>
+          {status && !importing && <span className="small muted">{status}</span>}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 /* ------------------------------------------------------------ sources */

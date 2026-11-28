@@ -37,6 +37,7 @@ Python files, four TypeScript/React files, one `index.html` and one
 | **Feature 2: Ghost Claims** | [`anthropics/claude-cookbooks`](https://github.com/anthropics/claude-cookbooks) citation prompt (**adapted prompt, no dependency**) | MIT | `backend/provenance.py` → `build_prompt()` wraps spans as `[SPAN id]…[/SPAN]` and demands `<cite span="…">` tags; `verify_answer()` performs the deterministic `GHOST_MODE=simple` check (`MIN_OVERLAP = 0.3`). |
 | **Feature 4: Macro graph** | [`vasturiano/react-force-graph`](https://github.com/vasturiano/react-force-graph) (`react-force-graph-2d`) | MIT | `frontend/src/GraphView.tsx` → `ForceGraph2D`, `nodeCanvasObject` halo, `emitParticle(link)` per SSE hop. |
 | **Feature 4: Micro bridges** | [`Eliav2/react-xarrows`](https://github.com/Eliav2/react-xarrows) | MIT | `frontend/src/ReaderAndProof.tsx` → `SpanBridges` (`<Xarrow animateDrawing={0.3}>`) plus `useXarrow()` inside a `requestAnimationFrame`-throttled capture-phase scroll listener. |
+| **Import: PDF text extraction** | [`mozilla/pdf.js`](https://github.com/mozilla/pdf.js) (`pdfjs-dist`) | Apache-2.0 | `frontend/src/xanadu.ts` → `extractPdfText()` (lazy `import("pdfjs-dist")`, `pdf.worker.min.mjs?url` worker), `pageToLines()` (row/column layout, hyphen joins, repeated header removal); `normalizeToPlainText()` strips Markdown/HTML for PDF, Markdown and text imports alike. |
 | **UI runtime** | [`facebook/react`](https://github.com/facebook/react) / `react-dom` | MIT | `frontend/src/App.tsx` mounts with `createRoot`. |
 | **Build tooling** | [`vitejs/vite`](https://github.com/vitejs/vite), `@vitejs/plugin-react`, `typescript`, `@types/react`, `@types/react-dom` | MIT / MIT / Apache-2.0 / MIT / MIT | `frontend/vite.config.ts`, `frontend/tsconfig.json`, `npm run build`. |
 | **API runtime** | [`fastapi/fastapi`](https://github.com/fastapi/fastapi), `pydantic`, `httpx`, `uvicorn` | MIT / MIT / BSD-3-Clause / BSD-3-Clause | `backend/app.py` (two routes), `backend/provenance.py` (`httpx.AsyncClient` REST call), `backend/requirements.txt`. |
@@ -69,6 +70,8 @@ export interface DocumentRecord {
   title: string;
   latestVersion: number;
   createdAt: string;
+  status: "active" | "removed";     // soft remove; restorable
+  useInQuestions: boolean;           // false = excluded from /ask (dimmed in graph)
 }
 
 export interface DocumentVersion {      // APPEND-ONLY: never mutated, never deleted
@@ -162,6 +165,7 @@ Devpost submission write-up to satisfy the disclosure requirement of the
 | `react-dom` | 19.3.1 | MIT | `createRoot` mount |
 | `react-force-graph-2d` | 1.29.2 | MIT | `ForceGraph2D`, `nodeCanvasObject`, `emitParticle` |
 | `react-xarrows` | 2.2.1 | MIT | `Xarrow`, `Xwrapper`, `useXarrow` |
+| `pdfjs-dist` | 6.5.438 | Apache-2.0 | page-by-page PDF text extraction, lazily imported only for PDF uploads |
 | `diff-match-patch-typescript` | 1.1.3 | Apache-2.0 | `DiffMatchPatch.diff_main`, `diff_xIndex`, `diff_cleanupSemantic` |
 | `vite` | 8.4.0 | MIT | dev server + production build |
 | `@vitejs/plugin-react` | 6.3.0 | MIT | React transform |
