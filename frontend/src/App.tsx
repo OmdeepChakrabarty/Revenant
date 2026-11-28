@@ -27,16 +27,44 @@ import {
   saveAnswer,
   setDocStatus,
   setDocUseInQuestions,
+  sourceAvailability,
 } from "./xanadu";
-import type { AIAnswerRecord, TraversalHop, XanaduStore } from "./xanadu";
+import type { AIAnswerRecord, SpanAddress, TraversalHop, XanaduStore } from "./xanadu";
 
 const DEFAULT_QUESTION = "Why does a Xanadu citation survive an edit?";
+const PULSE_CLASS = "pulse-hit";
 
 function errorMessage(error: unknown): string {
   if (error instanceof DOMException && error.name === "AbortError") return "request timed out";
   if (error instanceof Error) return error.message;
   return "unknown error";
 }
+
+function parseSpanId(spanId: string): { docId: string; docVersionId: string } | null {
+  const match = /^(.*)@v(\d+):\d+-\d+$/.exec(spanId);
+  if (!match) return null;
+  return { docId: match[1], docVersionId: `${match[1]}@v${match[2]}` };
+}
+
+function pulseElement(element: Element | null) {
+  const target = element as HTMLElement | null;
+  if (!target) return;
+  target.classList.remove(PULSE_CLASS);
+  void target.offsetWidth; // restart the animation
+  target.classList.add(PULSE_CLASS);
+  window.setTimeout(() => target.classList.remove(PULSE_CLASS), 1300);
+}
+
+interface FocusRequest {
+  target: "reader" | "proof";
+  elementId: string;
+  nonce: number;
+}
+
+type SourcesConfirm =
+  | { kind: "delete"; docId: string; title: string; versions: number }
+  | { kind: "reset" }
+  | null;
 
 function App() {
   const [store, setStore] = useState<XanaduStore | null>(null);
@@ -48,11 +76,16 @@ function App() {
   const [error, setError] = useState<string | null>(null);
   const [hop, setHop] = useState<TraversalHop | null>(null);
   const [selectedSpanId, setSelectedSpanId] = useState<string | null>(null);
+  const [activeClaim, setActiveClaim] = useState<number | null>(null);
+  const [requestedVersion, setRequestedVersion] = useState<string | null>(null);
+  const [focusRequest, setFocusRequest] = useState<FocusRequest | null>(null);
   const [importing, setImporting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const [storageError, setStorageError] = useState<string | null>(null);
   const timers = useRef<number[]>([]);
+  const pinnedClaim = useRef<number | null>(null);
+  const focusNonce = useRef(0);
 
   const clearTimers = useCallback(() => {
     timers.current.forEach((id) => window.clearTimeout(id));
@@ -106,6 +139,147 @@ function App() {
     if (!active.some((doc) => doc.docId === activeDocId)) setActiveDocId(active[0].docId);
   }, [store, activeDocId]);
 
+  /* --------------------------------------------------- evidence navigation */
+
+  const requestFocus = useCallback((target: FocusRequest["target"], elementId: string) => {
+    focusNonce.current += 1;
+    setFocusRequest({ target, elementId, nonce: focusNonce.current });
+  }, []);
+
+  // Scroll the pane's own scroll container (never the page) once the target exists.
+  useEffect(() => {
+    if (!focusRequest) return;
+    let cancelled = false;
+    let attempts = 0;
+    let timer = 0;
+    let frame = 0;
+
+    const scroll = () => {
+      if (cancelled) return;
+      const element = document.getElementById(focusRequest.elementId);
+      if (!element) {
+        if (attempts < 14) {
+          attempts += 1;
+          timer = window.setTimeout(scroll, 60);
+        }
+        return;
+      }
+      const container = document.getElementById(
+        focusRequest.target === "reader" ? "reader-body" : "proof-body",
+      );
+      if (container && container.scrollHeight > container.clientHeight + 4) {
+        const box = container.getBoundingClientRect();
+        const rect = element.getBoundingClientRect();
+        const delta = rect.top - box.top - (container.clientHeight - rect.height) / 2;
+        container.scrollTo({ top: container.scrollTop + delta, behavior: "smooth" });
+      } else {
+        element.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+      pulseElement(element);
+      setFocusRequest(null);
+    };
+
+    frame = requestAnimationFrame(scroll);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
+  }, [focusRequest]);
+
+  const claimIndexBySpan = useMemo(() => {
+    const map = new Map<string, number>();
+    answer?.sentences.forEach((sentence) => {
+      sentence.citedSpans.forEach((span) => {
+        if (!map.has(span.spanId)) map.set(span.spanId, sentence.sentenceIndex);
+      });
+    });
+    return map;
+  }, [answer]);
+
+  const activeClaimSpanIds = useMemo(() => {
+    if (activeClaim === null || !answer) return [];
+    const sentence = answer.sentences.find((item) => item.sentenceIndex === activeClaim);
+    return sentence ? sentence.citedSpans.map((span) => span.spanId) : [];
+  }, [activeClaim, answer]);
+
+  const clearClaimFocus = useCallback(() => {
+    pinnedClaim.current = null;
+    setActiveClaim(null);
+  }, []);
+
+  const hoverClaim = useCallback((index: number | null) => {
+    setActiveClaim(index === null ? pinnedClaim.current : index);
+  }, []);
+
+  const openDoc = useCallback(
+    (docId: string) => {
+      clearClaimFocus();
+      setSelectedSpanId(null);
+      setRequestedVersion(null);
+      setActiveDocId(docId);
+    },
+    [clearClaimFocus],
+  );
+
+  const focusSpanInReader = useCallback(
+    (span: SpanAddress) => {
+      if (!store || sourceAvailability(store, span.docId) !== "active") return;
+      setSelectedSpanId(span.spanId);
+      setActiveDocId(span.docId);
+      setRequestedVersion(span.docVersionId);
+      requestFocus("reader", span.spanId);
+    },
+    [requestFocus, store],
+  );
+
+  const pinClaim = useCallback(
+    (sentenceIndex: number) => {
+      pinnedClaim.current = sentenceIndex;
+      setActiveClaim(sentenceIndex);
+      const sentence = answer?.sentences.find((item) => item.sentenceIndex === sentenceIndex);
+      const span = sentence?.citedSpans[0];
+      if (span) focusSpanInReader(span);
+    },
+    [answer, focusSpanInReader],
+  );
+
+  const selectSpan = useCallback(
+    (spanId: string) => {
+      setSelectedSpanId(spanId);
+      const sentenceIndex = claimIndexBySpan.get(spanId);
+      if (sentenceIndex === undefined) return;
+      pinnedClaim.current = sentenceIndex;
+      setActiveClaim(sentenceIndex);
+      requestFocus("proof", `claim-${sentenceIndex}`);
+    },
+    [claimIndexBySpan, requestFocus],
+  );
+
+  const hoverSpan = useCallback(
+    (spanId: string | null) => {
+      if (spanId === null) {
+        hoverClaim(null);
+        return;
+      }
+      const sentenceIndex = claimIndexBySpan.get(spanId);
+      if (sentenceIndex !== undefined) hoverClaim(sentenceIndex);
+    },
+    [claimIndexBySpan, hoverClaim],
+  );
+
+  const openHop = useCallback(
+    (step: TraversalHop) => {
+      clearClaimFocus();
+      const parsed = parseSpanId(step.spanId);
+      setActiveDocId(step.toDocId);
+      setSelectedSpanId(step.spanId);
+      setRequestedVersion(parsed?.docVersionId ?? null);
+      requestFocus("reader", step.spanId);
+    },
+    [clearClaimFocus, requestFocus],
+  );
+
   const replayDemo = useCallback(
     (message: string) => {
       clearTimers();
@@ -130,6 +304,7 @@ function App() {
     setError(null);
     setHop(null);
     setSelectedSpanId(null);
+    clearClaimFocus();
     try {
       const result = await askQuestion({ question: text, store, onHop: (event) => setHop(event) });
       const refreshed = refreshAnswerStaleness(result, store);
@@ -146,7 +321,17 @@ function App() {
     } finally {
       setLoading(false);
     }
-  }, [loading, question, replayDemo, store]);
+  }, [clearClaimFocus, loading, question, replayDemo, store]);
+
+  /** Re-animate the particles for the answer currently on screen. */
+  const replayTraversal = useCallback(() => {
+    if (!answer) return;
+    clearTimers();
+    setHop(null);
+    answer.traversal.forEach((step, index) => {
+      timers.current.push(window.setTimeout(() => setHop(step), 350 + index * 520));
+    });
+  }, [answer, clearTimers]);
 
   const importFiles = useCallback(
     async (files: File[]) => {
@@ -225,16 +410,20 @@ function App() {
     applyStore(await resetDemoData(store));
   }, [applyStore, store]);
 
-  const openSource = useCallback((docId: string) => {
-    setActiveDocId(docId);
-    setSelectedSpanId(null);
-    setSourcesOpen(false);
-  }, []);
+  const openSource = useCallback(
+    (docId: string) => {
+      openDoc(docId);
+      setSourcesOpen(false);
+    },
+    [openDoc],
+  );
 
-  const jumpToSource = useCallback((docId: string, spanId: string) => {
-    setActiveDocId(docId);
-    setSelectedSpanId(spanId);
-  }, []);
+  const jumpToSource = useCallback(
+    (span: SpanAddress) => {
+      focusSpanInReader(span);
+    },
+    [focusSpanInReader],
+  );
 
   const graph = useMemo(
     () => (store ? buildGraph(store) : { nodes: [], links: [] }),
@@ -335,62 +524,77 @@ function App() {
 
       <div className="pane-grid">
         <Xwrapper>
-        <section className="pane">
-          <div className="pane-head">
-            <h2>Link graph</h2>
-            <span className="mono muted">hop stream</span>
-          </div>
-          <div className="pane-body tight">
-            <GraphView
-              graph={graph}
-              activeNodeId={activeDocId}
-              hop={hop}
-              onSelectNode={setActiveDocId}
-            />
-            <p className="small muted" style={{ marginTop: 10 }}>
-              Nodes are documents; edges are span links. Asking a question streams retrieval hops and
-              fires a particle along each traversed link.
-            </p>
-            <div className="hop-list">
-              {answer?.traversal.slice(0, 4).map((step) => (
-                <div key={`${step.step}-${step.spanId}`} className="hop">
-                  <b>{step.step}</b>
-                  <span>{step.fromDocId.replace("doc_", "")}</span>
-                  <span className="arrow">→</span>
-                  <span>{step.toDocId.replace("doc_", "")}</span>
-                </div>
-              ))}
+          <section className="pane">
+            <div className="pane-head">
+              <h2>Link graph</h2>
+              <span className="mono muted">hop stream</span>
             </div>
-          </div>
-        </section>
+            <div className="pane-body tight">
+              <GraphView
+                graph={graph}
+                activeNodeId={activeDocId}
+                hop={hop}
+                onSelectNode={openDoc}
+              />
+              <p className="small muted" style={{ marginTop: 10 }}>
+                Nodes are documents; edges are span links. Asking a question streams retrieval hops and
+                fires a particle along each traversed link.
+              </p>
+              <div className="hop-list">
+                {answer?.traversal.slice(0, 4).map((step) => (
+                  <button
+                    type="button"
+                    key={`${step.step}-${step.spanId}`}
+                    className="hop clickable"
+                    onClick={() => openHop(step)}
+                    title="Open this document at the cited span"
+                  >
+                    <b>{step.step}</b>
+                    <span>{step.fromDocId.replace("doc_", "")}</span>
+                    <span className="arrow">→</span>
+                    <span>{step.toDocId.replace("doc_", "")}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </section>
 
-        <ReaderPane
-          key={activeDocId}
-          store={store}
-          activeDocId={activeDocId}
-          citations={citations}
-          selectedSpanId={selectedSpanId}
-          onSelectDoc={setActiveDocId}
-          onSelectSpan={setSelectedSpanId}
-          onSave={saveDocument}
-          onImportFiles={importFiles}
-          onResetDemoData={resetSources}
-          importing={importing}
-        />
+          <ReaderPane
+            key={activeDocId}
+            store={store}
+            activeDocId={activeDocId}
+            citations={citations}
+            selectedSpanId={selectedSpanId}
+            targetVersion={requestedVersion}
+            activeClaimSpanIds={activeClaimSpanIds}
+            onSelectDoc={openDoc}
+            onSelectSpan={selectSpan}
+            onHoverSpan={hoverSpan}
+            onSave={saveDocument}
+            onOpenImport={openImportDialog}
+            onResetDemoData={resetSources}
+            importing={importing}
+          />
 
-        <ProofPane
-          answer={answer}
-          store={store}
-          source={source}
-          loading={loading}
-          error={error}
-          hop={hop}
-          selectedSpanId={selectedSpanId}
-          onSelectSpan={setSelectedSpanId}
-          onJumpToSource={jumpToSource}
-        />
+          <ProofPane
+            answer={answer}
+            store={store}
+            source={source}
+            loading={loading}
+            error={error}
+            hop={hop}
+            selectedSpanId={selectedSpanId}
+            activeClaim={activeClaim}
+            onHoverClaim={hoverClaim}
+            onPinClaim={pinClaim}
+            onSelectSpan={selectSpan}
+            onJumpToSource={jumpToSource}
+            onSelectHop={openHop}
+            onReplay={replayTraversal}
+            canReplay={!!answer && answer.traversal.length > 0}
+          />
 
-          <SpanBridges answer={answer} visibleSpanIds={visibleSpanIds} />
+          <SpanBridges answer={answer} activeClaim={activeClaim} visibleSpanIds={visibleSpanIds} />
         </Xwrapper>
       </div>
 
@@ -409,14 +613,13 @@ function App() {
       )}
     </div>
   );
+
+  function openImportDialog() {
+    void importFiles([]);
+  }
 }
 
 /* ------------------------------------------------------------ sources */
-
-type SourcesConfirm =
-  | { kind: "delete"; docId: string; title: string; versions: number }
-  | { kind: "reset" }
-  | null;
 
 interface SourcesPanelProps {
   store: XanaduStore;
