@@ -114,44 +114,100 @@ def strip_cites(text: str) -> Tuple[str, List[Tuple[str, int, int]]]:
     """
     Remove <cite> tags, returning clean text and cite positions in that text.
 
-    Models often write a claim and then repeat the quoted span inside the tag.
-    When the quote already ends the sentence, it is dropped so the reader does
-    not see the sentence twice; the citation still attaches to that position.
+    A card must show only the model's own sentence: quoted evidence belongs in
+    the "Show source" panel. So the inner quote is kept as claim text only when
+    it *is* the claim (nothing precedes it in the sentence). When the tag ends a
+    claim instead, the quote is dropped and its citation is carried forward to
+    the next sentence, which is the claim the model was actually citing.
     """
     clean: List[str] = []
     citations: List[Tuple[str, int, int]] = []
+    pending: List[Tuple[str, int]] = []
     cursor = 0
     length = 0
+
+    def anchor_end() -> None:
+        """Anchor on the claim's last visible character so it stays in range."""
+        visible = len("".join(clean).rstrip())
+        if visible > 0:
+            citations.append((span_id, visible - 1, visible))
+
     for match in CITE_RE.finditer(text):
+        span_id = match.group(1)
+        inner = match.group(2)
         plain = text[cursor:match.start()]
+
+        # A citation carried over from a dropped quote attaches to the first
+        # character of the prose that follows it, i.e. the next claim.
+        if pending and plain.strip():
+            start = length + (len(plain) - len(plain.lstrip()))
+            for deferred_id, _fallback in pending:
+                citations.append((deferred_id, start, start + 1))
+            pending.clear()
+
         clean.append(plain)
         length += len(plain)
-        inner = match.group(2)
-        already = _normalize("".join(clean))
-        start = length
-        if inner and _normalize(inner) and already.endswith(_normalize(inner)):
-            # Anchor the citation to the claim's last character so it stays in range.
-            quote_end = max(1, length - 1)
-            citations.append((match.group(1), max(0, quote_end - 1), quote_end))
+
+        rest = text[match.end():]
+        ends_claim = rest == "" or rest.strip() == "" or rest.lstrip(" \t").startswith("\n")
+        written = "".join(clean)
+        normalized_inner = _normalize(inner)
+        already = _normalize(written)
+        sentence_start = max(
+            written.rfind("."), written.rfind("!"), written.rfind("?"), written.rfind("\n")
+        ) + 1
+        has_claim_text = bool(written[sentence_start:].strip())
+
+        if not normalized_inner:
+            anchor_end()
+        elif ends_claim and has_claim_text:
+            # Trailing evidence: never shown on the card, only in "Show source".
+            pending.append((span_id, max(0, length - 1)))
+        elif already.endswith(normalized_inner):
+            # The model restated the quote inline after its own claim.
+            anchor_end()
         else:
             clean.append(inner)
             length += len(inner)
-            citations.append((match.group(1), start, length))
+            citations.append((span_id, length - len(inner), length))
+
         cursor = match.end()
-    clean.append(text[cursor:])
+
+    tail = text[cursor:]
+    if pending and tail.strip():
+        start = length + (len(tail) - len(tail.lstrip()))
+        for deferred_id, _fallback in pending:
+            citations.append((deferred_id, start, start + 1))
+        pending.clear()
+    clean.append(tail)
+    length += len(tail)
+    if pending:
+        visible = len("".join(clean).rstrip())
+        for deferred_id, _fallback in pending:
+            if visible > 0:
+                citations.append((deferred_id, visible - 1, visible))
+
     return "".join(clean), citations
 
 
 def sentence_ranges(text: str) -> List[Tuple[str, int, int]]:
-    """Split clean text into (sentence, start, end) with exact offsets."""
+    """
+    Split clean text into (sentence, start, end) with exact offsets.
+
+    Line breaks are sentence boundaries too: a claim that ends a line must not
+    be glued to the next one when the model omitted a period.
+    """
     ranges: List[Tuple[str, int, int]] = []
-    for match in re.finditer(r"[^.!?]*[.!?]+|[^.!?]+$", text):
-        raw = match.group(0)
-        stripped = raw.strip()
-        if not stripped:
-            continue
-        offset = match.start() + (len(raw) - len(raw.lstrip()))
-        ranges.append((stripped, offset, offset + len(stripped)))
+    line_start = 0
+    for line in text.split("\n"):
+        for match in re.finditer(r"[^.!?]*[.!?]+|[^.!?]+$", line):
+            raw = match.group(0)
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            start = line_start + match.start() + (len(raw) - len(raw.lstrip()))
+            ranges.append((stripped, start, start + len(stripped)))
+        line_start += len(line) + 1
     return ranges
 
 
