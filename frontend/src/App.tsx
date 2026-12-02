@@ -641,9 +641,6 @@ function App() {
             onPinClaim={pinClaim}
             onSelectSpan={selectSpan}
             onJumpToSource={jumpToSource}
-            onSelectHop={openHop}
-            onReplay={replayTraversal}
-            canReplay={!!answer && answer.traversal.length > 0}
           />
 
           <SpanBridges answer={answer} activeClaim={activeClaim} visibleSpanIds={visibleSpanIds} />

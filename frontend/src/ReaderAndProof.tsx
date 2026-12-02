@@ -50,6 +50,8 @@ interface MarkRange {
   spanId: string;
   start: number;
   end: number;
+  /** The quote is gone; this range shows where it stood before the edit. */
+  drift?: boolean;
 }
 
 interface MarkHandlers {
@@ -69,17 +71,27 @@ function renderWithMarks(content: string, marks: MarkRange[], handlers: MarkHand
     if (mark.start > cursor) nodes.push(content.slice(cursor, mark.start));
     const active = handlers.activeSpanIds.has(mark.spanId);
     const dimmed = handlers.dimOthers && !active;
+    const drift = !!mark.drift;
     nodes.push(
       <mark
         key={`${mark.spanId}-${index}`}
         id={mark.spanId}
         tabIndex={0}
         role="button"
-        aria-label={`Cited span ${mark.spanId}. Show the claim it supports.`}
-        className={[active ? "active" : "", dimmed ? "dim" : "", handlers.selectedSpanId === mark.spanId ? "selected" : ""]
+        aria-label={
+          drift
+            ? `Changed passage ${mark.spanId}. The quoted text no longer matches this document. Show the claim it supported.`
+            : `Cited span ${mark.spanId}. Show the claim it supports.`
+        }
+        className={[
+          drift ? "drift" : "",
+          active ? "active" : "",
+          dimmed ? "dim" : "",
+          handlers.selectedSpanId === mark.spanId ? "selected" : "",
+        ]
           .filter(Boolean)
           .join(" ") || undefined}
-        title={mark.spanId}
+        title={drift ? `${mark.spanId} · changed after this citation was written` : mark.spanId}
         onClick={() => handlers.onSelectSpan(mark.spanId)}
         onKeyDown={(event) => {
           if (event.key !== "Enter" && event.key !== " ") return;
@@ -148,9 +160,22 @@ export function ReaderPane({
       return [{ spanId: entry.span.spanId, start: entry.span.start, end: entry.span.end }];
     }
     // Latest view: follow the remapped offsets, unless the text mutated.
-    if (entry.check.stalenessStatus === "outdated") return [];
+    if (entry.check.stalenessStatus === "outdated") {
+      // The quote is gone, but where it stood is still the evidence: mark it.
+      const start = Math.min(Math.max(entry.check.newStart, 0), viewing.content.length);
+      const end = Math.min(Math.max(entry.check.newEnd, start), viewing.content.length);
+      if (end <= start) return [];
+      return [{ spanId: entry.span.spanId, start, end, drift: true }];
+    }
     return [{ spanId: entry.span.spanId, start: entry.check.newStart, end: entry.check.newEnd }];
   });
+
+  // Counted in the latest view only: an older version still holds the quoted
+  // text exactly where it was addressed, so nothing has drifted there yet.
+  const showingLatest = !!viewing && viewing.version === latest?.version;
+  const driftCount = showingLatest
+    ? citingSpans.filter((entry) => entry.check.stalenessStatus === "outdated").length
+    : 0;
 
   const activeSpanIds = useMemo(() => new Set(activeClaimSpanIds), [activeClaimSpanIds]);
   const activeClaim = activeClaimSpanIds.length > 0 ? activeClaimSpanIds : null;
@@ -244,6 +269,16 @@ export function ReaderPane({
               {viewVersion !== latest?.version && <span className="badge">read-only history</span>}
             </div>
 
+            {!editing && driftCount > 0 && (
+              <p className="drift-note">
+                <mark className="drift">changed</mark>{" · "}
+                {driftCount === 1
+                  ? "1 cited passage no longer matches the quoted text"
+                  : `${driftCount} cited passages no longer match the quoted text`}
+                {". The answer is outdated."}
+              </p>
+            )}
+
             {editing ? (
               <>
                 <textarea
@@ -309,14 +344,12 @@ interface ProofPaneProps {
   onPinClaim: (sentenceIndex: number) => void;
   onSelectSpan: (spanId: string) => void;
   onJumpToSource: (span: SpanAddress) => void;
-  onSelectHop: (hop: TraversalHop) => void;
-  onReplay: () => void;
-  canReplay: boolean;
 }
 
 function statusLabel(sentence: AIAnswerRecord["sentences"][number]): string {
   if (sentence.stalenessStatus === "outdated") return "outdated";
-  return sentence.groundingStatus;
+  if (sentence.groundingStatus === "unsupported") return "ghost claim";
+  return "supported";
 }
 
 const CONTEXT_CHARS = 80;
@@ -349,7 +382,7 @@ function SourcePreview({
     <div className={`source-preview${gone ? " gone" : ""}`}>
       <div className="source-preview-head">
         <span className="source-preview-title">{title}</span>
-        <span className="cite-chip" title={span.spanId}>
+        <span className="cite-token" title={span.spanId}>
           {span.spanId.split(":")[0].split("@")[1] ?? `v${span.version}`}:{span.start}-{span.end}
         </span>
       </div>
@@ -392,9 +425,6 @@ export function ProofPane({
   onPinClaim,
   onSelectSpan,
   onJumpToSource,
-  onSelectHop,
-  onReplay,
-  canReplay,
 }: ProofPaneProps) {
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
 
@@ -424,6 +454,22 @@ export function ProofPane({
     return map;
   }, [answer, store]);
 
+  const verdict = useMemo(() => {
+    if (!answer) return null;
+    let supported = 0;
+    let ghost = 0;
+    let outdated = 0;
+    for (const sentence of answer.sentences) {
+      if (sentence.stalenessStatus === "outdated") outdated += 1;
+      else if (sentence.groundingStatus === "unsupported") ghost += 1;
+      else supported += 1;
+    }
+    const state = outdated > 0 ? "stale" : ghost > 0 ? "ghost" : "ok";
+    const label =
+      state === "stale" ? "Outdated" : state === "ghost" ? "Contains ghost claims" : "Verified";
+    return { state, label, supported, ghost, outdated };
+  }, [answer]);
+
   const badgeClass =
     source === "live" ? "badge badge-live" : source === "fallback" ? "badge badge-demo" : "badge";
   const badgeText =
@@ -439,6 +485,27 @@ export function ProofPane({
         </span>
       </div>
       <div className="pane-body" id="proof-body">
+        {verdict && (
+          <div className="verdict" role="status" aria-live="polite">
+            <span className={`verdict-pill verdict-${verdict.state}`}>
+              <span className="dot" />
+              {verdict.label}
+            </span>
+            <span className="verdict-counts">
+              <b>{verdict.supported}</b> supported
+              <span className="sep"> · </span>
+              <b>{verdict.ghost}</b> ghost
+              <span className="sep"> · </span>
+              <b>{verdict.outdated}</b> outdated
+            </span>
+            {verdict.outdated > 0 && (
+              <span className="verdict-note">
+                a cited source changed after this answer was written
+              </span>
+            )}
+          </div>
+        )}
+
         {error && <div className="error-box">{error}</div>}
 
         {loading && (
@@ -456,42 +523,7 @@ export function ProofPane({
             <p className="section-title">Question</p>
             <p style={{ margin: "0 0 12px", fontSize: 14 }}>{answer.question}</p>
 
-            {answer.traversal.length > 0 && (
-              <>
-                <div className="traversal-head">
-                  <p className="section-title" style={{ margin: 0 }}>
-                    Traversal · {answer.traversal.length} hops
-                  </p>
-                  <button
-                    className="btn btn-sm"
-                    onClick={onReplay}
-                    disabled={!canReplay}
-                    title="Replay the particles for the last traversal"
-                  >
-                    Replay
-                  </button>
-                </div>
-                <div className="hop-list" style={{ marginBottom: 14 }}>
-                  {answer.traversal.map((step) => (
-                    <button
-                      type="button"
-                      key={`${step.step}-${step.spanId}`}
-                      className={`hop clickable${hop?.step === step.step ? " current" : ""}`}
-                      onClick={() => onSelectHop(step)}
-                      title="Open this document at the cited span"
-                    >
-                      <b>{step.step}</b>
-                      <span>{step.fromDocId.replace("doc_", "")}</span>
-                      <span className="arrow">→</span>
-                      <span>{step.toDocId.replace("doc_", "")}</span>
-                      <span style={{ marginLeft: "auto" }}>{step.spanId.split(":")[1]}</span>
-                    </button>
-                  ))}
-                </div>
-              </>
-            )}
-
-            <p className="section-title">Verified sentences</p>
+            <p className="section-title">Claims</p>
             <div id="claim-list">
               {answer.sentences.map((sentence) => {
                 const index = sentence.sentenceIndex;
@@ -554,22 +586,20 @@ export function ProofPane({
                     {hasSource && (
                       <div className="claim-source-row">
                         {sentence.citedSpans.map((span) => (
-                          <span
+                          <button
+                            type="button"
                             key={span.spanId}
                             className="cite-chip"
                             title={span.spanId}
-                            style={
-                              selectedSpanId === span.spanId
-                                ? { borderColor: "rgba(217,119,6,0.75)", background: "rgba(217,119,6,0.16)", color: "#f5e3c8" }
-                                : undefined
-                            }
+                            aria-label={`Show cited passage ${span.spanId} in the Reader`}
+                            aria-pressed={selectedSpanId === span.spanId}
                             onClick={(event) => {
                               event.stopPropagation();
                               onSelectSpan(span.spanId);
                             }}
                           >
                             v{span.version}:{span.start}-{span.end}
-                          </span>
+                          </button>
                         ))}
                       </div>
                     )}
@@ -577,16 +607,23 @@ export function ProofPane({
                       sentence.citedSpans.map((span) => (
                         <SourcePreview key={span.spanId} span={span} store={store} onJump={onJumpToSource} />
                       ))}
-                    {ghost && <span className="small muted">no retrievable source</span>}
+                    {ghost && (
+                      <p className="ghost-note">
+                        <span aria-hidden="true">⚠</span>
+                        No retrievable source: every citation was missing, unverified, or unrelated to this
+                        sentence.
+                      </p>
+                    )}
                   </div>
                 );
               })}
             </div>
 
             {staleDocs.size > 0 && (
-              <>
-                <div className="divider" />
-                <p className="section-title">Outdated · Then vs. Now</p>
+              <details className="diff-disclosure">
+                <summary>
+                  Then vs. Now · {staleDocs.size} changed {staleDocs.size === 1 ? "source" : "sources"}
+                </summary>
                 {[...staleDocs.entries()].map(([docId, info]) => {
                   const before = getVersion(store, info.citedVersionId);
                   const after = getLatestVersion(store, docId);
@@ -619,7 +656,7 @@ export function ProofPane({
                     </div>
                   );
                 })}
-              </>
+              </details>
             )}
           </>
         )}
