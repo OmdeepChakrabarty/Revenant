@@ -29,6 +29,7 @@ export interface CitedSpanEntry {
 }
 
 interface ReaderPaneProps {
+  className?: string;
   store: XanaduStore;
   activeDocId: string;
   citations: Map<string, CitedSpanEntry>;
@@ -100,6 +101,7 @@ function renderWithMarks(content: string, marks: MarkRange[], handlers: MarkHand
 }
 
 export function ReaderPane({
+  className,
   store,
   activeDocId,
   citations,
@@ -165,7 +167,7 @@ export function ReaderPane({
   };
 
   return (
-    <section className="pane">
+    <section className={className ? `pane ${className}` : "pane"}>
       <div className="pane-head">
         <h2>Reader · I-Space</h2>
         <span className="mono muted">{versions.length} immutable version{versions.length === 1 ? "" : "s"}</span>
@@ -294,6 +296,7 @@ export function ReaderPane({
 /* --------------------------------------------------------------- proof */
 
 interface ProofPaneProps {
+  className?: string;
   answer: AIAnswerRecord | null;
   store: XanaduStore;
   source: AnswerSource;
@@ -376,6 +379,7 @@ function SourcePreview({
 }
 
 export function ProofPane({
+  className,
   answer,
   store,
   source,
@@ -426,7 +430,7 @@ export function ProofPane({
     source === "live" ? "Live backend" : source === "fallback" ? "Demo · backend unreachable" : "Recorded demo";
 
   return (
-    <section className="pane">
+    <section className={className ? `pane ${className}` : "pane"}>
       <div className="pane-head">
         <h2>Proof · V-Space</h2>
         <span className={badgeClass}>
@@ -556,7 +560,7 @@ export function ProofPane({
                             title={span.spanId}
                             style={
                               selectedSpanId === span.spanId
-                                ? { borderColor: "rgba(125,211,252,0.8)", background: "rgba(125,211,252,0.2)" }
+                                ? { borderColor: "rgba(217,119,6,0.75)", background: "rgba(217,119,6,0.16)", color: "#f5e3c8" }
                                 : undefined
                             }
                             onClick={(event) => {
@@ -688,7 +692,7 @@ export function SpanBridges({ answer, activeClaim, visibleSpanIds }: SpanBridges
           key={`${sentence.sentenceIndex}-${span.spanId}`}
           start={`claim-${sentence.sentenceIndex}`}
           end={span.spanId}
-          color={sentence.groundingStatus === "supported" ? "rgba(125,211,252,0.6)" : "rgba(248,113,113,0.45)"}
+          color={sentence.groundingStatus === "supported" ? "rgba(217,119,6,0.55)" : "rgba(248,113,113,0.4)"}
           strokeWidth={1.4}
           path="smooth"
           animateDrawing={0.3}

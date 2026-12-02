@@ -455,16 +455,16 @@ function App() {
   if (!store) {
     return (
       <div className="app">
-        <header className="topbar">
-          <div className="brand">
-            <h1>
-              Xanadu <span>Resurrection</span>
-            </h1>
-            <p>Immutable I-Space · verifiable AI citations</p>
-          </div>
-        </header>
-        <div style={{ padding: 24 }} className="muted">
-          {error ?? "Loading the docuverse…"}
+        <div className="bento">
+          <header className="tile tile-brand">
+            <div className="brand">
+              <h1>
+                Xanadu <span>Resurrection</span>
+              </h1>
+              <p>Immutable I-Space · verifiable AI citations</p>
+            </div>
+          </header>
+          <div className="tile tile-notice muted">{error ?? "Loading the docuverse…"}</div>
         </div>
       </div>
     );
@@ -495,63 +495,79 @@ function App() {
         importFiles(Array.from(event.dataTransfer.files));
       }}
     >
-      <header className="topbar">
-        <div className="brand">
-          <h1>
-            Xanadu <span>Resurrection</span>
-          </h1>
-          <p>Immutable I-Space · span-addressed citations · ghost-claim verification</p>
-        </div>
-        <div className="topbar-spacer" />
-        <button
-          className="btn btn-sm"
-          onClick={() => setSourcesOpen(true)}
-          aria-haspopup="dialog"
-          aria-expanded={sourcesOpen}
-          title="Exclude, remove, restore or delete sources"
-        >
-          Sources ({activeDocs.length})
-        </button>
-        <button
-          className="btn btn-sm"
-          onClick={() => setImportOpen(true)}
-          title="Import PDF, Markdown or text — or drop files anywhere"
-        >
-          {importing ? "Importing…" : "Import"}
-        </button>
-        <span className="badge" title="Every edit appends a new immutable version">
-          {activeDocs.length} sources · {store.documentVersions.length} versions · {store.spanLinks.length} spans
-        </span>
-      </header>
+      <div className="bento">
+        <header className="tile tile-brand">
+          <div className="brand">
+            <h1>
+              Xanadu <span>Resurrection</span>
+            </h1>
+            <p>Immutable I-Space · span-addressed citations · ghost-claim verification</p>
+          </div>
+          <div className="brand-side">
+            <div className="tile-actions">
+              <button
+                className="btn btn-sm"
+                onClick={() => setSourcesOpen(true)}
+                aria-haspopup="dialog"
+                aria-expanded={sourcesOpen}
+                title="Exclude, remove, restore or delete sources"
+              >
+                Sources ({activeDocs.length})
+              </button>
+              <button
+                className="btn btn-sm"
+                onClick={() => setImportOpen(true)}
+                title="Import PDF, Markdown or text — or drop files anywhere"
+              >
+                {importing ? "Importing…" : "Import"}
+              </button>
+            </div>
+            <div className="stat-strip" title="Every edit appends a new immutable version">
+              <div className="stat">
+                <span className="stat-n">{activeDocs.length}</span>
+                <span className="stat-k">sources</span>
+              </div>
+              <div className="stat">
+                <span className="stat-n">{store.documentVersions.length}</span>
+                <span className="stat-k">versions</span>
+              </div>
+              <div className="stat">
+                <span className="stat-n">{store.spanLinks.length}</span>
+                <span className="stat-k">spans</span>
+              </div>
+            </div>
+          </div>
+        </header>
 
-      <form
-        className="question-row"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void ask();
-        }}
-      >
-        <input
-          value={question}
-          onChange={(event) => setQuestion(event.target.value)}
-          placeholder={DEFAULT_QUESTION}
-          aria-label="Question"
-        />
-        <button
-          className="btn btn-primary"
-          type="submit"
-          disabled={loading || !question.trim() || activeDocs.length === 0}
-          title={activeDocs.length === 0 ? "Import a document or reset the demo data first" : undefined}
+        <form
+          className="tile tile-ask"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void ask();
+          }}
         >
-          {loading ? "Tracing…" : "Ask the archive"}
-        </button>
-      </form>
+          <div className="question-row">
+            <input
+              value={question}
+              onChange={(event) => setQuestion(event.target.value)}
+              placeholder={DEFAULT_QUESTION}
+              aria-label="Question"
+            />
+            <button
+              className="btn btn-primary"
+              type="submit"
+              disabled={loading || !question.trim() || activeDocs.length === 0}
+              title={activeDocs.length === 0 ? "Import a document or reset the demo data first" : undefined}
+            >
+              {loading ? "Tracing…" : "Ask the archive"}
+            </button>
+          </div>
+        </form>
 
-      {notice && <div className="notice">{notice}</div>}
+        {notice && <div className="tile tile-notice">{notice}</div>}
 
-      <div className="pane-grid">
         <Xwrapper>
-          <section className="pane">
+          <section className="pane tile tile-graph">
             <div className="pane-head">
               <h2>Link graph</h2>
               <button
@@ -570,7 +586,7 @@ function App() {
                 hop={hop}
                 onSelectNode={openDoc}
               />
-              <p className="small muted" style={{ marginTop: 10 }}>
+              <p className="small muted" style={{ margin: 0 }}>
                 Nodes are documents; edges are span links. Asking a question streams retrieval hops and
                 fires a particle along each traversed link.
               </p>
@@ -595,6 +611,7 @@ function App() {
 
           <ReaderPane
             key={activeDocId}
+            className="tile tile-reader"
             store={store}
             activeDocId={activeDocId}
             citations={citations}
@@ -611,6 +628,7 @@ function App() {
           />
 
           <ProofPane
+            className="tile tile-proof"
             answer={answer}
             store={store}
             source={source}

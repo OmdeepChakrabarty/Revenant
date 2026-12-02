@@ -25,6 +25,7 @@ export default function GraphView({ graph, activeNodeId, hop, onSelectNode }: Gr
   const graphRef = useRef<any>(null);
   const lastKey = useRef("");
   const [width, setWidth] = useState(300);
+  const [height, setHeight] = useState(300);
   const [hoveredNode, setHoveredNode] = useState<string | null>(null);
 
   // ForceGraph mutates its data, so hand it a private copy.
@@ -40,8 +41,10 @@ export default function GraphView({ graph, activeNodeId, hop, onSelectNode }: Gr
     const element = containerRef.current;
     if (!element) return;
     const observer = new ResizeObserver((entries) => {
-      const next = entries[0]?.contentRect.width ?? 300;
-      setWidth(Math.max(180, Math.floor(next)));
+      const box = entries[0]?.contentRect;
+      if (!box) return;
+      setWidth(Math.max(180, Math.floor(box.width)));
+      setHeight(Math.max(220, Math.floor(box.height)));
     });
     observer.observe(element);
     return () => observer.disconnect();
@@ -106,17 +109,17 @@ export default function GraphView({ graph, activeNodeId, hop, onSelectNode }: Gr
         ref={graphRef}
         graphData={data}
         width={width}
-        height={300}
-        backgroundColor="#0c1017"
+        height={height}
+        backgroundColor="#141416"
         cooldownTicks={140}
         d3AlphaDecay={0.025}
         warmupTicks={20}
-        linkColor={() => "rgba(125,211,252,0.28)"}
+        linkColor={() => "rgba(161,161,170,0.28)"}
         linkWidth={1.2}
         linkDirectionalParticles={2}
-        linkDirectionalParticleWidth={2.4}
+        linkDirectionalParticleWidth={2.2}
         linkDirectionalParticleSpeed={0.006}
-        linkDirectionalParticleColor={() => "#a78bfa"}
+        linkDirectionalParticleColor={() => "#d97706"}
         onNodeClick={(node: any) => onSelectNode(String(node.id))}
         onNodeHover={(node: any) => setHoveredNode(node ? String(node.id) : null)}
         nodeRelSize={5}
@@ -127,23 +130,23 @@ export default function GraphView({ graph, activeNodeId, hop, onSelectNode }: Gr
           if (active) {
             ctx.beginPath();
             ctx.arc(node.x, node.y, radius + 7, 0, Math.PI * 2);
-            ctx.fillStyle = "rgba(125,211,252,0.16)";
+            ctx.fillStyle = "rgba(217,119,6,0.14)";
             ctx.fill();
             ctx.beginPath();
             ctx.arc(node.x, node.y, radius + 3, 0, Math.PI * 2);
-            ctx.strokeStyle = "rgba(125,211,252,0.75)";
-            ctx.lineWidth = 1.4;
+            ctx.strokeStyle = "rgba(217,119,6,0.7)";
+            ctx.lineWidth = 1.3;
             ctx.stroke();
           }
           ctx.beginPath();
           ctx.arc(node.x, node.y, radius, 0, Math.PI * 2);
           ctx.fillStyle = active
-            ? "#7dd3fc"
+            ? "#d97706"
             : dimmed
-              ? "#313a49"
+              ? "#2e2e33"
               : node.id === hop?.toDocId
-                ? "#a78bfa"
-                : "#4b5c74";
+                ? "#ea580c"
+                : "#52525b";
           ctx.fill();
 
           if (!labelled.has(String(node.id))) return;
@@ -152,8 +155,22 @@ export default function GraphView({ graph, activeNodeId, hop, onSelectNode }: Gr
           ctx.font = `${fontSize}px ui-sans-serif, system-ui, sans-serif`;
           ctx.textAlign = "center";
           ctx.textBaseline = "top";
-          ctx.fillStyle = active || node.id === hoveredNode ? "#dff4ff" : dimmed ? "#5b6577" : "#8b97ab";
-          ctx.fillText(label, node.x, node.y + radius + 2);
+          ctx.fillStyle = active || node.id === hoveredNode ? "#f4f4f5" : dimmed ? "#52525b" : "#a1a1aa";
+          // node.x/y are world coordinates, so clamp through the canvas
+          // transform to keep labels inside the visible viewport.
+          const matrix = ctx.getTransform();
+          const zoom = matrix.a || 1;
+          const pad = 6 * (window.devicePixelRatio || 1);
+          const halfLabel = (ctx.measureText(label).width / 2) * zoom;
+          const screenX = node.x * zoom + matrix.e;
+          const screenY = node.y * zoom + matrix.f + (radius + 2) * zoom;
+          const maxX = Math.max(halfLabel + pad, ctx.canvas.width - halfLabel - pad);
+          const maxY = Math.max(pad, ctx.canvas.height - fontSize * zoom - pad);
+          ctx.fillText(
+            label,
+            (Math.min(maxX, Math.max(halfLabel + pad, screenX)) - matrix.e) / zoom,
+            (Math.min(maxY, Math.max(pad, screenY)) - matrix.f) / zoom,
+          );
         }}
         nodePointerAreaPaint={(node: any, color: string, ctx: CanvasRenderingContext2D) => {
           ctx.fillStyle = color;
