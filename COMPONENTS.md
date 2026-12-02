@@ -179,3 +179,15 @@ Devpost submission write-up to satisfy the disclosure requirement of the
 
 Adapted (not installed): `hypothesis/client` (BSD-2-Clause),
 `anthropics/claude-cookbooks` (MIT), `google/diff-match-patch` (Apache-2.0).
+
+---
+
+## E. Development Tooling (not shipped)
+
+The following is an agent skill used while developing the UI. It is not imported
+by, bundled with, or reachable from the shipped application, and it adds no
+runtime dependency to either Vercel project.
+
+| Component | Version | License | Scope |
+| :--- | :--- | :--- | :--- |
+| [`pbakaus/impeccable`](https://github.com/pbakaus/impeccable) (agent skill) | 4.13.0 | Apache-2.0 | `.agents/skills/impeccable/` — design vocabulary, UX critique/audit playbooks and the local slop detector used during development. |
