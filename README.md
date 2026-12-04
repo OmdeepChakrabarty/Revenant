@@ -1,4 +1,4 @@
-# Xanadu Resurrection
+# Revenant
 
 **An immutable, span-addressed archive for AI answers — every generated sentence is verified against the source characters it cites, ghost claims are named, and citations drift visibly when a source is edited.**
 
