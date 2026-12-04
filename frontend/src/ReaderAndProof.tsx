@@ -3,8 +3,8 @@
  *
  * ReaderPane: immutable version history + inline "Save as v+1" editor, with
  * every cited span highlighted as a <mark id={spanId}>.
- * ProofPane: sentence-level grounded claims, faded Ghost Claims and the
- * "Then vs. Now" diff once a cited source has moved on.
+ * ProofPane: sentence-level grounded claims, high-contrast Ghost Claims and the
+ * scoped "Then vs. Now" diff once a cited source has moved on.
  * SpanBridges: react-xarrows bridge for the single active claim.
  */
 import { useEffect, useMemo, useState } from "react";
@@ -19,7 +19,7 @@ import {
   getVersionsForDoc,
   sourceAvailability,
 } from "./xanadu";
-import type { AIAnswerRecord, SpanAddress, StaleCheck, TraversalHop, XanaduStore } from "./xanadu";
+import type { AIAnswerRecord, DiffSegment, SpanAddress, StaleCheck, TraversalHop, XanaduStore } from "./xanadu";
 
 export type AnswerSource = "recorded" | "live" | "fallback";
 
@@ -112,6 +112,38 @@ function renderWithMarks(content: string, marks: MarkRange[], handlers: MarkHand
   return nodes;
 }
 
+/** Clip long unchanged equal segments around edits so long papers stay scannable in Then vs. Now. */
+function scopeDiffSegments(segments: DiffSegment[], contextChars = 160): DiffSegment[] {
+  const hasChange = segments.some((s) => s.op !== "eq");
+  if (!hasChange) return segments;
+  return segments.map((segment, idx) => {
+    if (segment.op !== "eq" || segment.text.length <= contextChars * 2 + 40) return segment;
+    const isFirst = idx === 0;
+    const isLast = idx === segments.length - 1;
+    if (isFirst) {
+      return { op: "eq", text: `…${segment.text.slice(-contextChars)}` };
+    }
+    if (isLast) {
+      return { op: "eq", text: `${segment.text.slice(0, contextChars)}…` };
+    }
+    return {
+      op: "eq",
+      text: `${segment.text.slice(0, contextChars)}\n[…]\n${segment.text.slice(-contextChars)}`,
+    };
+  });
+}
+
+function scopeBeforeContent(content: string, segments: DiffSegment[], contextChars = 160): string {
+  if (content.length <= 700) return content;
+  const firstEq = segments[0]?.op === "eq" ? segments[0].text.length : 0;
+  const start = Math.max(0, firstEq - contextChars);
+  const lastEq = segments[segments.length - 1]?.op === "eq" ? segments[segments.length - 1].text.length : 0;
+  const end = Math.min(content.length, content.length - Math.max(0, lastEq - contextChars));
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < content.length ? "…" : "";
+  return `${prefix}${content.slice(start, end)}${suffix}`;
+}
+
 export function ReaderPane({
   className,
   store,
@@ -135,12 +167,19 @@ export function ReaderPane({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(latest?.content ?? "");
   const [saving, setSaving] = useState(false);
+  const [savedVersion, setSavedVersion] = useState<number | null>(null);
 
   useEffect(() => {
     if (!latest) return;
     setViewVersion(latest.version);
     if (!editing) setDraft(latest.content);
   }, [latest, editing]);
+
+  useEffect(() => {
+    if (savedVersion === null) return;
+    const timer = window.setTimeout(() => setSavedVersion(null), 3200);
+    return () => window.clearTimeout(timer);
+  }, [savedVersion]);
 
   // A jump from a claim may point at an older version: open exactly that one.
   useEffect(() => {
@@ -170,8 +209,6 @@ export function ReaderPane({
     return [{ spanId: entry.span.spanId, start: entry.check.newStart, end: entry.check.newEnd }];
   });
 
-  // Counted in the latest view only: an older version still holds the quoted
-  // text exactly where it was addressed, so nothing has drifted there yet.
   const showingLatest = !!viewing && viewing.version === latest?.version;
   const driftCount = showingLatest
     ? citingSpans.filter((entry) => entry.check.stalenessStatus === "outdated").length
@@ -184,8 +221,10 @@ export function ReaderPane({
     if (!latest || saving) return;
     setSaving(true);
     try {
+      const nextVersion = latest.version + 1;
       await onSave(activeDocId, draft);
       setEditing(false);
+      setSavedVersion(nextVersion);
     } finally {
       setSaving(false);
     }
@@ -195,7 +234,9 @@ export function ReaderPane({
     <section className={className ? `pane ${className}` : "pane"}>
       <div className="pane-head">
         <h2>Reader · I-Space</h2>
-        <span className="mono muted">{versions.length} immutable version{versions.length === 1 ? "" : "s"}</span>
+        <span className="mono muted">
+          {versions.length} immutable version{versions.length === 1 ? "" : "s"}
+        </span>
       </div>
       <div className="pane-body" id="reader-body">
         {activeDocs.length > 0 && (
@@ -240,7 +281,19 @@ export function ReaderPane({
             <div style={{ display: "flex", alignItems: "flex-start", gap: 8, flexWrap: "wrap" }}>
               <div style={{ flex: 1, minWidth: 160 }}>
                 <h3 className="doc-title">{store.documents.find((d) => d.docId === activeDocId)?.title}</h3>
-                <div className="mono muted">{viewing.docVersionId}</div>
+                <div className="doc-meta-row">
+                  <span className="mono muted">{viewing.docVersionId}</span>
+                  {citingSpans.length > 0 && (
+                    <button
+                      type="button"
+                      className="reverse-index-btn"
+                      onClick={() => onSelectSpan(citingSpans[0].span.spanId)}
+                      title="Jump to the first claim in the Proof pane citing this document"
+                    >
+                      Cited by {citingSpans.length} span{citingSpans.length === 1 ? "" : "s"} →
+                    </button>
+                  )}
+                </div>
               </div>
               {!editing && latest && (
                 <button
@@ -250,24 +303,51 @@ export function ReaderPane({
                     setEditing(true);
                   }}
                 >
-                  Edit
+                  {showingLatest ? "Edit" : `Edit latest (v${latest.version})`}
                 </button>
               )}
             </div>
 
-            <div style={{ display: "flex", gap: 5, flexWrap: "wrap", margin: "9px 0 12px" }}>
+            <div className="version-strip">
               {versions.map((version) => (
                 <button
                   key={version.docVersionId}
-                  className={`btn btn-sm${version.version === viewVersion ? " btn-primary" : ""}`}
+                  className={`btn btn-sm${version.version === viewVersion ? " btn-active" : ""}`}
                   onClick={() => setViewVersion(version.version)}
                   title={version.contentHash}
                 >
                   v{version.version}
                 </button>
               ))}
-              {viewVersion !== latest?.version && <span className="badge">read-only history</span>}
+              {viewVersion !== latest?.version && (
+                <>
+                  <span className="badge badge-demo">read-only history</span>
+                  {latest && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setViewVersion(latest.version)}
+                    >
+                      Latest (v{latest.version})
+                    </button>
+                  )}
+                </>
+              )}
+              {savedVersion !== null && (
+                <span className="save-flash" role="status">
+                  Appended v{savedVersion}
+                </span>
+              )}
             </div>
+
+            {!editing && marks.length > 0 && (
+              <div className="reader-legend">
+                <span>
+                  <span className="legend-swatch" aria-hidden="true" />
+                  Highlighted spans are live character addresses — click any span to inspect its claim
+                </span>
+              </div>
+            )}
 
             {!editing && driftCount > 0 && (
               <p className="drift-note">
@@ -297,7 +377,7 @@ export function ReaderPane({
                   </button>
                   <span className="small muted">
                     {citingSpans.length > 0
-                      ? "Tip: change the highlighted passage to watch the answer go stale."
+                      ? "Tip: edit a highlighted passage to trigger citation drift."
                       : "History is append-only; nothing is overwritten."}
                   </span>
                 </div>
@@ -344,6 +424,8 @@ interface ProofPaneProps {
   onPinClaim: (sentenceIndex: number) => void;
   onSelectSpan: (spanId: string) => void;
   onJumpToSource: (span: SpanAddress) => void;
+  onRetryAsk?: () => void;
+  onReplayDemo?: () => void;
 }
 
 function statusLabel(sentence: AIAnswerRecord["sentences"][number]): string {
@@ -392,18 +474,15 @@ function SourcePreview({
         {after && <span className="ctx">{after}…</span>}
       </p>
       <div className="claim-source-row">
-        <span className="mono muted">{span.spanId}</span>
         <span className="jump-wrap" title={jumpTitle}>
           <button
+            type="button"
             className="btn btn-sm jump-btn"
             disabled={gone}
             aria-label={jumpTitle}
-            onClick={(event) => {
-              event.stopPropagation();
-              onJump(span);
-            }}
+            onClick={() => onJump(span)}
           >
-            Jump to source
+            Jump to source →
           </button>
         </span>
       </div>
@@ -425,6 +504,8 @@ export function ProofPane({
   onPinClaim,
   onSelectSpan,
   onJumpToSource,
+  onRetryAsk,
+  onReplayDemo,
 }: ProofPaneProps) {
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
 
@@ -500,16 +581,34 @@ export function ProofPane({
             </span>
             {verdict.outdated > 0 && (
               <span className="verdict-note">
-                a cited source changed after this answer was written
+                A cited source changed after this answer was written.
               </span>
             )}
           </div>
         )}
 
-        {error && <div className="error-box">{error}</div>}
+        {error && (
+          <div className="error-box" role="alert">
+            <span>{error}</span>
+            {(onRetryAsk || onReplayDemo) && (
+              <div className="error-actions">
+                {onRetryAsk && (
+                  <button type="button" className="btn btn-sm" onClick={onRetryAsk} disabled={loading}>
+                    Retry
+                  </button>
+                )}
+                {onReplayDemo && (
+                  <button type="button" className="btn btn-sm" onClick={onReplayDemo} disabled={loading}>
+                    Replay demo
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {loading && (
-          <div className="small muted pulsing" style={{ marginBottom: 10 }}>
+          <div className="small muted pulsing" style={{ marginBottom: 10, fontWeight: 700 }}>
             Walking the link graph… {hop ? `hop ${hop.step} → ${hop.toDocId}` : "selecting a start document"}
           </div>
         )}
@@ -521,7 +620,7 @@ export function ProofPane({
         ) : (
           <>
             <p className="section-title">Question</p>
-            <p style={{ margin: "0 0 12px", fontSize: 14 }}>{answer.question}</p>
+            <p style={{ margin: "0 0 14px", fontSize: 14.5, fontWeight: 600 }}>{answer.question}</p>
 
             <p className="section-title">Claims</p>
             <div id="claim-list">
@@ -539,13 +638,10 @@ export function ProofPane({
                 const hasSource = sentence.citedSpans.length > 0;
                 const isOpen = expanded.has(index);
                 return (
-                  <div
+                  <article
                     key={index}
                     id={`claim-${index}`}
-                    tabIndex={0}
-                    role="button"
-                    aria-pressed={isActive}
-                    aria-label={`Claim ${index + 1}: ${label}. Open its source passage.`}
+                    aria-label={`Claim ${index + 1}: ${label}`}
                     className={[
                       "sentence",
                       ghost ? "ghost" : "",
@@ -554,12 +650,6 @@ export function ProofPane({
                     ]
                       .filter(Boolean)
                       .join(" ")}
-                    onClick={() => onPinClaim(index)}
-                    onKeyDown={(event) => {
-                      if (event.key !== "Enter" && event.key !== " ") return;
-                      event.preventDefault();
-                      onPinClaim(index);
-                    }}
                     onMouseEnter={() => onHoverClaim(index)}
                     onMouseLeave={() => onHoverClaim(null)}
                   >
@@ -568,21 +658,28 @@ export function ProofPane({
                         {label}
                       </span>
                       {goneBadge && <span className="s-flag s-stale">{goneBadge}</span>}
-                      {hasSource && (
-                        <button
-                          type="button"
-                          className="btn btn-sm claim-toggle"
-                          aria-expanded={isOpen}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            toggleExpanded(index);
-                          }}
-                        >
-                          {isOpen ? "Hide source" : "Show source"}
-                        </button>
-                      )}
+                      <div className="sentence-head-actions">
+                        {hasSource && (
+                          <button
+                            type="button"
+                            className="btn btn-sm claim-toggle"
+                            aria-expanded={isOpen}
+                            onClick={() => toggleExpanded(index)}
+                          >
+                            {isOpen ? "Hide source" : "Show source"}
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div>{sentence.text}</div>
+                    <button
+                      type="button"
+                      className="claim-body-btn"
+                      aria-pressed={isActive}
+                      onClick={() => onPinClaim(index)}
+                      title={hasSource ? "Pin bridge and jump to cited source" : undefined}
+                    >
+                      {sentence.text}
+                    </button>
                     {hasSource && (
                       <div className="claim-source-row">
                         {sentence.citedSpans.map((span) => (
@@ -593,10 +690,7 @@ export function ProofPane({
                             title={span.spanId}
                             aria-label={`Show cited passage ${span.spanId} in the Reader`}
                             aria-pressed={selectedSpanId === span.spanId}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              onSelectSpan(span.spanId);
-                            }}
+                            onClick={() => onSelectSpan(span.spanId)}
                           >
                             v{span.version}:{span.start}-{span.end}
                           </button>
@@ -609,18 +703,24 @@ export function ProofPane({
                       ))}
                     {ghost && (
                       <p className="ghost-note">
-                        <span aria-hidden="true">⚠</span>
-                        No retrievable source: every citation was missing, unverified, or unrelated to this
-                        sentence.
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="square" aria-hidden="true">
+                          <path d="M12 3L2 20h20L12 3z" />
+                          <line x1="12" y1="10" x2="12" y2="14" />
+                          <line x1="12" y1="17" x2="12.01" y2="17" />
+                        </svg>
+                        <span>
+                          No retrievable source: every citation was missing, unverified, or unrelated to this
+                          sentence.
+                        </span>
                       </p>
                     )}
-                  </div>
+                  </article>
                 );
               })}
             </div>
 
             {staleDocs.size > 0 && (
-              <details className="diff-disclosure">
+              <details className="diff-disclosure" open>
                 <summary>
                   Then vs. Now · {staleDocs.size} changed {staleDocs.size === 1 ? "source" : "sources"}
                 </summary>
@@ -628,20 +728,23 @@ export function ProofPane({
                   const before = getVersion(store, info.citedVersionId);
                   const after = getLatestVersion(store, docId);
                   if (!before || !after) return null;
+                  const segments = diffSegments(before.content, after.content);
+                  const scopedSegments = scopeDiffSegments(segments);
+                  const scopedBefore = scopeBeforeContent(before.content, segments);
                   return (
                     <div key={docId} style={{ marginBottom: 14 }}>
-                      <div className="small" style={{ marginBottom: 6 }}>
+                      <div className="small" style={{ marginBottom: 6, fontWeight: 700 }}>
                         {store.documents.find((d) => d.docId === docId)?.title ?? docId}
                       </div>
                       <div className="diff-grid">
                         <div className="diff-col diff-old">
-                          <h4>Then · {before.docVersionId}</h4>
-                          <div className="diff-box">{before.content}</div>
+                          <h3>Then · {before.docVersionId}</h3>
+                          <div className="diff-box">{scopedBefore}</div>
                         </div>
                         <div className="diff-col diff-new">
-                          <h4>Now · {after.docVersionId}</h4>
+                          <h3>Now · {after.docVersionId}</h3>
                           <div className="diff-box">
-                            {diffSegments(before.content, after.content).map((segment, index) =>
+                            {scopedSegments.map((segment, index) =>
                               segment.op === "del" ? (
                                 <del key={index}>{segment.text}</del>
                               ) : segment.op === "ins" ? (
@@ -729,11 +832,11 @@ export function SpanBridges({ answer, activeClaim, visibleSpanIds }: SpanBridges
           key={`${sentence.sentenceIndex}-${span.spanId}`}
           start={`claim-${sentence.sentenceIndex}`}
           end={span.spanId}
-          color={sentence.groundingStatus === "supported" ? "rgba(217,119,6,0.55)" : "rgba(248,113,113,0.4)"}
-          strokeWidth={1.4}
+          color={sentence.groundingStatus === "supported" ? "#ff5a1f" : "#d92626"}
+          strokeWidth={2.4}
           path="smooth"
           animateDrawing={0.3}
-          headSize={4}
+          headSize={5}
           zIndex={5}
           divContainerProps={{ className: "span-bridge" }}
         />

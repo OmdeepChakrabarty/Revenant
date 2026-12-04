@@ -1,7 +1,7 @@
 /**
  * GraphView.tsx — Feature 4, macro view.
  * react-force-graph-2d renders the document graph; every incoming SSE `hop`
- * fires emitParticle() on the matching link, and the active node gets a halo.
+ * fires emitParticle() on the matching link, and the active node gets a hard-ink frame.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import ForceGraph2D from "react-force-graph-2d";
@@ -81,9 +81,9 @@ export default function GraphView({ graph, activeNodeId, hop, onSelectNode }: Gr
     if (!fg) return;
     const count = Math.max(1, data.nodes.length);
     const charge = fg.d3Force("charge");
-    if (charge && typeof charge.strength === "function") charge.strength(-160 - count * 12);
+    if (charge && typeof charge.strength === "function") charge.strength(-120 - count * 10);
     const linkForce = fg.d3Force("link");
-    if (linkForce && typeof linkForce.distance === "function") linkForce.distance(55 + count * 6);
+    if (linkForce && typeof linkForce.distance === "function") linkForce.distance(46 + count * 4);
     fg.d3ReheatSimulation?.();
   }, [data]);
 
@@ -110,72 +110,108 @@ export default function GraphView({ graph, activeNodeId, hop, onSelectNode }: Gr
         graphData={data}
         width={width}
         height={height}
-        backgroundColor="#141416"
-        cooldownTicks={140}
-        d3AlphaDecay={0.025}
-        warmupTicks={20}
-        linkColor={() => "rgba(161,161,170,0.28)"}
-        linkWidth={1.2}
+        backgroundColor="rgba(0,0,0,0)"
+        cooldownTicks={90}
+        d3AlphaDecay={0.035}
+        warmupTicks={25}
+        onEngineStop={() => {
+          try {
+            graphRef.current?.zoomToFit(220, 34);
+          } catch {
+            /* ignore if unmounted */
+          }
+        }}
+        linkColor={() => "rgba(18,18,18,0.42)"}
+        linkWidth={1.8}
         linkDirectionalParticles={2}
-        linkDirectionalParticleWidth={2.2}
+        linkDirectionalParticleWidth={3.6}
         linkDirectionalParticleSpeed={0.006}
-        linkDirectionalParticleColor={() => "#d97706"}
+        linkDirectionalParticleColor={() => "#ff5a1f"}
         onNodeClick={(node: any) => onSelectNode(String(node.id))}
         onNodeHover={(node: any) => setHoveredNode(node ? String(node.id) : null)}
-        nodeRelSize={5}
+        nodeRelSize={6}
         nodeCanvasObject={(node: any, ctx: CanvasRenderingContext2D, scale: number) => {
           const active = node.id === activeNodeId;
+          const isHopTarget = node.id === hop?.toDocId;
           const dimmed = !!node.dimmed;
-          const radius = active ? 7 : 5;
+          const radius = active ? 7.5 : 5.5;
+          const offset = 2 / Math.max(scale, 0.5);
+
           if (active) {
             ctx.beginPath();
-            ctx.arc(node.x, node.y, radius + 7, 0, Math.PI * 2);
-            ctx.fillStyle = "rgba(217,119,6,0.14)";
+            ctx.arc(node.x, node.y, radius + 4.5, 0, Math.PI * 2);
+            ctx.fillStyle = "#ffd23f";
             ctx.fill();
-            ctx.beginPath();
-            ctx.arc(node.x, node.y, radius + 3, 0, Math.PI * 2);
-            ctx.strokeStyle = "rgba(217,119,6,0.7)";
-            ctx.lineWidth = 1.3;
+            ctx.strokeStyle = "#121212";
+            ctx.lineWidth = 1.5 / Math.max(scale, 0.5);
             ctx.stroke();
           }
+
+          // Hard offset ink shadow
+          ctx.beginPath();
+          ctx.arc(node.x + offset, node.y + offset, radius, 0, Math.PI * 2);
+          ctx.fillStyle = "#121212";
+          ctx.fill();
+
+          // Node circle with crisp ink outline
           ctx.beginPath();
           ctx.arc(node.x, node.y, radius, 0, Math.PI * 2);
           ctx.fillStyle = active
-            ? "#d97706"
+            ? "#ff5a1f"
             : dimmed
-              ? "#2e2e33"
-              : node.id === hop?.toDocId
-                ? "#ea580c"
-                : "#52525b";
+              ? "#cfc7b4"
+              : isHopTarget
+                ? "#ffd23f"
+                : "#fffdf7";
           ctx.fill();
+          ctx.strokeStyle = "#121212";
+          ctx.lineWidth = 1.6 / Math.max(scale, 0.5);
+          ctx.stroke();
 
           if (!labelled.has(String(node.id))) return;
-          const label = String(node.label ?? node.id);
-          const fontSize = Math.max(9 / scale, 2.6);
-          ctx.font = `${fontSize}px ui-sans-serif, system-ui, sans-serif`;
-          ctx.textAlign = "center";
-          ctx.textBaseline = "top";
-          ctx.fillStyle = active || node.id === hoveredNode ? "#f4f4f5" : dimmed ? "#52525b" : "#a1a1aa";
-          // node.x/y are world coordinates, so clamp through the canvas
-          // transform to keep labels inside the visible viewport.
+          const rawLabel = String(node.label ?? node.id);
+          const label = rawLabel.length > 22 ? `${rawLabel.slice(0, 21)}…` : rawLabel;
+          const fontSize = Math.max(9 / scale, 2.5);
+          ctx.font = `700 ${fontSize}px "Archivo", ui-sans-serif, system-ui, sans-serif`;
+          const textWidth = ctx.measureText(label).width;
+          const padX = 4 / scale;
+          const padY = 2 / scale;
+
+          // Clamp label inside visible viewport
           const matrix = ctx.getTransform();
           const zoom = matrix.a || 1;
-          const pad = 6 * (window.devicePixelRatio || 1);
-          const halfLabel = (ctx.measureText(label).width / 2) * zoom;
+          const edgePad = 8 * (window.devicePixelRatio || 1);
+          const halfBox = (textWidth / 2 + padX) * zoom;
+          const boxH = (fontSize + padY * 2) * zoom;
           const screenX = node.x * zoom + matrix.e;
-          const screenY = node.y * zoom + matrix.f + (radius + 2) * zoom;
-          const maxX = Math.max(halfLabel + pad, ctx.canvas.width - halfLabel - pad);
-          const maxY = Math.max(pad, ctx.canvas.height - fontSize * zoom - pad);
-          ctx.fillText(
-            label,
-            (Math.min(maxX, Math.max(halfLabel + pad, screenX)) - matrix.e) / zoom,
-            (Math.min(maxY, Math.max(pad, screenY)) - matrix.f) / zoom,
-          );
+          const screenY = node.y * zoom + matrix.f + (radius + 4) * zoom;
+          const maxX = Math.max(halfBox + edgePad, ctx.canvas.width - halfBox - edgePad);
+          const maxY = Math.max(edgePad, ctx.canvas.height - boxH - edgePad);
+          const drawX = (Math.min(maxX, Math.max(halfBox + edgePad, screenX)) - matrix.e) / zoom;
+          const drawY = (Math.min(maxY, Math.max(edgePad, screenY)) - matrix.f) / zoom;
+
+          const rectX = drawX - textWidth / 2 - padX;
+          const rectY = drawY;
+          const rectW = textWidth + padX * 2;
+          const rectH = fontSize + padY * 2;
+
+          ctx.fillStyle = "#121212";
+          ctx.fillRect(rectX + offset * 0.8, rectY + offset * 0.8, rectW, rectH);
+          ctx.fillStyle = active ? "#ffd23f" : dimmed ? "#e9e2d2" : "#fffdf7";
+          ctx.fillRect(rectX, rectY, rectW, rectH);
+          ctx.strokeStyle = "#121212";
+          ctx.lineWidth = 1.1 / Math.max(scale, 0.5);
+          ctx.strokeRect(rectX, rectY, rectW, rectH);
+
+          ctx.textAlign = "center";
+          ctx.textBaseline = "top";
+          ctx.fillStyle = dimmed ? "#575248" : "#121212";
+          ctx.fillText(label, drawX, drawY + padY);
         }}
         nodePointerAreaPaint={(node: any, color: string, ctx: CanvasRenderingContext2D) => {
           ctx.fillStyle = color;
           ctx.beginPath();
-          ctx.arc(node.x, node.y, 9, 0, Math.PI * 2);
+          ctx.arc(node.x, node.y, 10, 0, Math.PI * 2);
           ctx.fill();
         }}
       />

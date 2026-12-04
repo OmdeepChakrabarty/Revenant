@@ -15,6 +15,11 @@ __pycache__/
 .DS_Store
 .vscode/
 
+# local demo recording (agent-browser config + rendered video)
+agent-browser.json
+demo.mp4
+code-walkthrough.mp4
+
 # impeccable-ignore-start
 # Ephemeral output, runtime state, and per-dev overrides.
 # The **/ prefix covers .impeccable at the repo root or in a nested workspace.

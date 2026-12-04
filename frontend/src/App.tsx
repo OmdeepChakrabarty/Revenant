@@ -641,6 +641,8 @@ function App() {
             onPinClaim={pinClaim}
             onSelectSpan={selectSpan}
             onJumpToSource={jumpToSource}
+            onRetryAsk={() => void ask()}
+            onReplayDemo={() => replayDemo("Replaying the recorded demo answer.")}
           />
 
           <SpanBridges answer={answer} activeClaim={activeClaim} visibleSpanIds={visibleSpanIds} />
